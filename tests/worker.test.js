@@ -35,14 +35,11 @@ test('keeps query redirects on the proxy origin', async () => {
   assert.equal(response.headers.get('location'), 'https://proxy.test/example.com/file');
 });
 
-test('blocks non-allowlisted targets', async () => {
-  const response = await worker.fetch(new Request('https://proxy.test/https://example.com/file'));
-  assert.equal(response.status, 403);
-});
-
-test('rejects the retired endpoint and nested proxy URLs before fetching', async t => {
+test('rejects unsupported targets before fetching', async t => {
   const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('unexpected'));
   for (const path of [
+    '/https://example.com/file',
+    '/https://github.com:invalid-port/user/repo/archive/main.zip',
     '/perl-pe-para',
     '/https://proxy.test/https://api.github.com/user',
     '/https:/proxy.test/https://api.github.com/user',

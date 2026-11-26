@@ -43,7 +43,7 @@
     <h1><img src="/github.svg" alt="" width="35" height="35">GitHub <span>Accelerator</span></h1>
     <form action="/" method="get" target="_blank" rel="noopener">
       <label for="url">输入 GitHub 文件链接</label>
-      <input id="url" name="q" type="text" placeholder="输入 GitHub 文件链接：" required spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go">
+      <input id="url" name="q" type="text" placeholder="输入 GitHub 文件链接" required pattern="\s*\S[\s\S]*" title="请输入资源链接" spellcheck="false" autocomplete="off" autocapitalize="off" enterkeyhint="go">
       <button type="submit">加速下载</button>
     </form>
   </main>
@@ -52,11 +52,11 @@
       <section aria-label="使用说明">
         <p>粘贴 Release 文件、源码压缩包或单个文件的链接即可下载。链接可以省略协议头。</p>
         <p>也可以在资源链接前加上本站地址。支持 raw、Gist、GitHub API、GitLab 和 Pages 资源。</p>
-        <p>Clone 用法：<code class="clone" id="clone">git clone https://proxy.example.com/https://github.com/user/project.git</code></p>
+        <p>克隆仓库<code class="clone" id="clone">git clone https://proxy.example.com/https://github.com/user/project.git</code></p>
         <p>项目文件夹不能直接下载。</p>
       </section>
       <section aria-label="链接示例">
-        <p>可用链接示例：</p>
+        <p>链接示例</p>
         <ul>
           <li>分支源码：<code>https://github.com/user/project/archive/main.zip</code></li>
           <li>Release 源码：<code>https://github.com/user/project/archive/v0.1.0.tar.gz</code></li>
@@ -67,19 +67,6 @@
     </div>
   </footer>
   <script>
-    const input = document.querySelector('#url');
-    input.addEventListener('input', () => input.setCustomValidity(''));
-    input.addEventListener('invalid', () => {
-      if (!input.value.trim()) input.setCustomValidity('请输入需要加速的资源链接');
-    });
-    document.querySelector('form').addEventListener('submit', event => {
-      input.value = input.value.trim();
-      if (!input.value) {
-        event.preventDefault();
-        input.setCustomValidity('请输入需要加速的资源链接');
-        input.reportValidity();
-      }
-    });
     document.querySelector('#clone').textContent = `git clone ${location.origin}/https://github.com/user/project.git`;
   </script>
 </body>

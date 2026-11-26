@@ -1,21 +1,15 @@
 const MAX_REDIRECTS = 3;
+const MAX_FILE_SIZE = 100 * 1024 * 1024;
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 const HEALTH_TEXT = 'GitHub Proxy is running.';
 const FORBIDDEN_TEXT = 'Forbidden: Invalid resource target.';
 
 const OWNER_REPO = '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+';
 const HOST_PATTERNS = [
-  { host: 'github.com', path: new RegExp(`^/${OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)`, 'i') },
-  { host: 'raw.githubusercontent.com', path: new RegExp(`^/${OWNER_REPO}/.+`, 'i') },
-  { host: 'raw.github.com', path: new RegExp(`^/${OWNER_REPO}/.+`, 'i') },
-  { host: 'gist.githubusercontent.com', path: /^\/[A-Za-z0-9_.-]+\/.+/i },
-  { host: 'gist.github.com', path: /^\/[A-Za-z0-9_.-]+\/.+/i },
-  { host: 'api.github.com', path: /^\/.+/ },
-  { host: 'git.io', path: /^\/.+/ },
-  { host: 'gitlab.com', path: /^\/.+/ },
-  { host: 'gitlab.net', path: /^\/.+/ },
-  { host: '*.github.io', path: /^\/.+/ },
-  { host: '*.gitlab.io', path: /^\/.+/ },
+  [['github.com'], new RegExp(`^/${OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)`, 'i')],
+  [['raw.githubusercontent.com', 'raw.github.com'], new RegExp(`^/${OWNER_REPO}/.+`, 'i')],
+  [['gist.githubusercontent.com', 'gist.github.com'], /^\/[A-Za-z0-9_.-]+\/.+/i],
+  [['api.github.com', 'git.io', 'gitlab.com', 'gitlab.net', '*.github.io', '*.gitlab.io'], /^\/.+/],
 ];
 const REDIRECT_HOSTS = new Set([
   'codeload.github.com',
@@ -52,10 +46,9 @@ const RATE_LIMIT = {
   ipMaxRequests: 10,
   globalWindowMs: 1000,
   globalMaxRequests: 5,
-  maxFileSize: 100 * 1024 * 1024,
 };
 const perIpRequests = new Map();
-let globalRequests = [];
+const globalRequests = [];
 
 export default {
   async fetch(request, env) {
@@ -115,18 +108,12 @@ function parseTarget(rawTarget, base) {
   if (/^[a-z][a-z\d+.-]*:/i.test(target) && !/^https?:/i.test(target)) return null;
 
   if (!base) {
-    target = /^https?:/i.test(target)
-      ? target.replace(/^https?:\/*/i, 'https://')
-      : `https://${target}`;
+    target = `https://${target.replace(/^https?:\/*/i, '')}`;
   }
 
-  try {
-    const url = new URL(target, base);
-    if (url.protocol === 'http:') url.protocol = 'https:';
-    return url.protocol === 'https:' ? url : null;
-  } catch {
-    return null;
-  }
+  const url = URL.parse(target, base);
+  if (url?.protocol === 'http:') url.protocol = 'https:';
+  return url?.protocol === 'https:' ? url : null;
 }
 
 function hostMatches(host, pattern) {
@@ -135,15 +122,18 @@ function hostMatches(host, pattern) {
 }
 
 function isAllowed(url) {
-  if (url.port && url.port !== '443') return false;
-  const host = url.hostname.toLowerCase();
-  return HOST_PATTERNS.some(({ host: pat, path: regex }) =>
-    hostMatches(host, pat) && regex.test(url.pathname)
+  if (url.protocol !== 'https:' || url.port) return false;
+  return HOST_PATTERNS.some(([hosts, path]) =>
+    hosts.some(host => hostMatches(url.hostname, host)) && path.test(url.pathname)
   );
 }
 
 async function proxy(request, target, redirects = 0) {
-  const upstream = await fetch(target.href, upstreamInit(request, redirects === 0));
+  const { method, body } = request;
+  const requestHeaders = new Headers(request.headers);
+  for (const header of REQUEST_HEADERS_TO_DROP) requestHeaders.delete(header);
+  if (redirects) requestHeaders.delete('authorization');
+  const upstream = await fetch(target.href, { method, headers: requestHeaders, body, redirect: 'manual' });
   const headers = new Headers(upstream.headers);
   if (isTooLarge(headers.get('content-length'))) {
     await upstream.body?.cancel();
@@ -157,7 +147,7 @@ async function proxy(request, target, redirects = 0) {
       headers.set('location', `/${redirect.href}`);
     } else if (
       redirects < MAX_REDIRECTS
-      && ['GET', 'HEAD'].includes(request.method)
+      && ['GET', 'HEAD'].includes(method)
       && !redirect.port
       && REDIRECT_HOSTS.has(redirect.hostname)
     ) {
@@ -172,24 +162,12 @@ async function proxy(request, target, redirects = 0) {
   headers.set('access-control-expose-headers', '*');
   RESPONSE_HEADERS_TO_DROP.forEach(header => headers.delete(header));
 
-  if (request.method === 'HEAD') await upstream.body?.cancel();
-  return new Response(request.method === 'HEAD' ? null : upstream.body, {
+  if (method === 'HEAD') await upstream.body?.cancel();
+  return new Response(method === 'HEAD' ? null : upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers,
   });
-}
-
-function upstreamInit(request, forwardAuthorization) {
-  const headers = new Headers(request.headers);
-  REQUEST_HEADERS_TO_DROP.forEach(header => headers.delete(header));
-  if (!forwardAuthorization) headers.delete('authorization');
-  return {
-    method: request.method,
-    headers,
-    redirect: 'manual',
-    body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body,
-  };
 }
 
 function preflight(request) {
@@ -210,6 +188,7 @@ function text(body, status = 200, headers = {}) {
     headers: { 'content-type': 'text/plain; charset=utf-8', ...headers },
   });
 }
+
 function prune(timestamps, windowMs, now) {
   while (timestamps.length && timestamps[0] <= now - windowMs) timestamps.shift();
 }
@@ -228,25 +207,22 @@ function allowRateLimit(ip, now = Date.now()) {
   prune(globalRequests, RATE_LIMIT.globalWindowMs, now);
   if (globalRequests.length >= RATE_LIMIT.globalMaxRequests) return false;
 
-  let bucket = perIpRequests.get(ip);
-  if (!bucket) {
-    bucket = [];
-    perIpRequests.set(ip, bucket);
-  }
+  const bucket = perIpRequests.get(ip) ?? [];
   if (bucket.length >= RATE_LIMIT.ipMaxRequests) return false;
 
   globalRequests.push(now);
   bucket.push(now);
+  perIpRequests.set(ip, bucket);
   return true;
 }
 
 function resetRateLimits() {
   perIpRequests.clear();
-  globalRequests = [];
+  globalRequests.length = 0;
 }
 
 function isTooLarge(contentLength) {
-  return /^\d+$/.test(contentLength ?? '') && Number(contentLength) > RATE_LIMIT.maxFileSize;
+  return /^\d+$/.test(contentLength ?? '') && Number(contentLength) > MAX_FILE_SIZE;
 }
 
 export { isAllowed, parseTarget, allowRateLimit, resetRateLimits, isTooLarge };

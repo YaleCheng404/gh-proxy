@@ -2,6 +2,7 @@ import re
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -25,17 +26,10 @@ MAX_FILE_SIZE = 100 * 1024 * 1024
 
 OWNER_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 HOST_PATTERNS = [
-    ("github.com", re.compile(rf"^/{OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)", re.I)),
-    ("raw.githubusercontent.com", re.compile(rf"^/{OWNER_REPO}/.+", re.I)),
-    ("raw.github.com", re.compile(rf"^/{OWNER_REPO}/.+", re.I)),
-    ("gist.githubusercontent.com", re.compile(r"^/[A-Za-z0-9_.-]+/.+", re.I)),
-    ("gist.github.com", re.compile(r"^/[A-Za-z0-9_.-]+/.+", re.I)),
-    ("api.github.com", re.compile(r"^/.+")),
-    ("git.io", re.compile(r"^/.+")),
-    ("gitlab.com", re.compile(r"^/.+")),
-    ("gitlab.net", re.compile(r"^/.+")),
-    ("*.github.io", re.compile(r"^/.+")),
-    ("*.gitlab.io", re.compile(r"^/.+")),
+    (("github.com",), re.compile(rf"^/{OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)", re.I)),
+    (("raw.githubusercontent.com", "raw.github.com"), re.compile(rf"^/{OWNER_REPO}/.+", re.I)),
+    (("gist.githubusercontent.com", "gist.github.com"), re.compile(r"^/[A-Za-z0-9_.-]+/.+", re.I)),
+    (("api.github.com", "git.io", "gitlab.com", "gitlab.net", "*.github.io", "*.gitlab.io"), re.compile(r"^/.+")),
 ]
 REDIRECT_HOSTS = {
     "codeload.github.com",
@@ -75,6 +69,7 @@ async def lifespan(app: FastAPI):
         limits=httpx.Limits(max_keepalive_connections=200, max_connections=1000),
         timeout=httpx.Timeout(15, read=60),
         follow_redirects=False,
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
     ) as client:
         app.state.client = client
         yield
@@ -126,8 +121,9 @@ def is_too_large(content_length: str | None) -> bool:
 
 @app.api_route("/", methods=["GET", "HEAD"])
 async def index(request: Request, q: str | None = None):
-    if q and q.strip():
-        return RedirectResponse(f"{str(request.base_url).rstrip('/')}/{q.strip().lstrip('/')}", 301)
+    target = (q or "").strip()
+    if target:
+        return RedirectResponse(f"{str(request.base_url).rstrip('/')}/{target.lstrip('/')}", 301)
     return FileResponse(PUBLIC_DIR / "index.html")
 
 
@@ -189,35 +185,36 @@ def _host_matches(host: str, pattern: str) -> bool:
         return host.endswith(pattern[1:])
     return host == pattern
 
+
 def is_allowed(url: httpx.URL) -> bool:
-    host = (url.host or "").lower()
     return url.scheme == "https" and url.port in {None, 443} and any(
-        _host_matches(host, pat) and path.match(url.path)
-        for pat, path in HOST_PATTERNS
+        any(_host_matches(url.host, pattern) for pattern in hosts) and path.match(url.path)
+        for hosts, path in HOST_PATTERNS
     )
 
 
 async def proxy(request: Request, target: httpx.URL, redirects: int = 0) -> Response:
     client = request.app.state.client
-    headers = {
+    request_headers = {
         key: value
         for key, value in request.headers.items()
         if key.lower() not in REQUEST_HEADERS_TO_DROP
     }
     if redirects:
-        headers.pop("authorization", None)
+        request_headers.pop("authorization", None)
     content = request.stream() if request.method not in {"GET", "HEAD"} else None
-    upstream = client.build_request(request.method, target, headers=headers, content=content)
+    upstream = client.build_request(request.method, target, headers=request_headers, content=content)
     response = await client.send(upstream, stream=True)
     if is_too_large(response.headers.get("content-length")):
         await response.aclose()
         return PlainTextResponse("Request Entity Too Large", 413)
 
-    location = response.headers.get("location")
+    headers = dict(response.headers)
+    location = headers.get("location")
     redirect = parse_target(urljoin(str(target), location)) if location else None
     if redirect:
         if is_allowed(redirect):
-            location = f"/{redirect}"
+            headers["location"] = f"/{redirect}"
         elif (
             redirects < MAX_REDIRECTS
             and request.method in {"GET", "HEAD"}
@@ -227,22 +224,17 @@ async def proxy(request: Request, target: httpx.URL, redirects: int = 0) -> Resp
             await response.aclose()
             return await proxy(request, redirect, redirects + 1)
         else:
-            location = str(redirect)
-    return stream_response(response, location, request.method)
+            headers["location"] = str(redirect)
 
-
-def stream_response(response: httpx.Response, location: str | None, method: str) -> Response:
-    headers = dict(response.headers)
-    if location:
-        headers["location"] = location
     for header in RESPONSE_HEADERS_TO_DROP:
         headers.pop(header, None)
     headers.update({
         "access-control-allow-origin": "*",
         "access-control-expose-headers": "*",
     })
-    if method == "HEAD":
-        return Response(status_code=response.status_code, headers=headers, background=BackgroundTask(response.aclose))
+    if request.method == "HEAD":
+        await response.aclose()
+        return Response(status_code=response.status_code, headers=headers)
     return StreamingResponse(
         response.aiter_raw(CHUNK_SIZE),
         status_code=response.status_code,

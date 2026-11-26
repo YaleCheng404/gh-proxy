@@ -1,4 +1,5 @@
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -85,17 +86,16 @@ class TrackedStream(httpx.AsyncByteStream):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
-
     async def asyncSetUp(self):
         reset_rate_limits()
         self.requests = []
         self.streams = []
         self.respond = lambda request: httpx.Response(200, stream=self.new_stream())
-        upstream = httpx.AsyncClient(transport=httpx.MockTransport(self.send))
         self.client = await self.enterAsyncContext(
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver')
         )
-        self.enterContext(patch('app.main.httpx.AsyncClient', return_value=upstream))
+        upstream = partial(httpx.AsyncClient, transport=httpx.MockTransport(self.send))
+        self.enterContext(patch('app.main.httpx.AsyncClient', upstream))
         await self.enterAsyncContext(app.router.lifespan_context(app))
 
     def new_stream(self, content=b'data'):
@@ -129,13 +129,10 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(str(self.requests[0].url), 'https://api.github.com/search/code?q=a%2Bb&per_page=1')
 
-    async def test_rejects_unknown_targets_and_ports(self):
-        for path in ('unknown', 'https://example.com/file', 'https://github.com:8443/user/repo/archive/main.zip'):
-            self.assertEqual((await self.client.get(f'/{path}')).status_code, 403)
-        self.assertEqual(self.requests, [])
-
-    async def test_rejects_retired_endpoint_and_nested_proxy_urls_before_fetching(self):
+    async def test_rejects_unsupported_targets_before_fetching(self):
         for path in (
+            '/https://example.com/file',
+            '/https://github.com:8443/user/repo/archive/main.zip',
             '/perl-pe-para',
             '/http://testserver/https://api.github.com/user',
             '/http:/testserver/https://api.github.com/user',
@@ -163,6 +160,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers['content-range'], 'bytes 0-3/10')
         self.assertEqual(response.headers['access-control-allow-origin'], '*')
         self.assertNotIn('set-cookie', response.headers)
+        self.assertFalse(app.state.client.cookies)
 
     async def test_head_closes_upstream_without_body(self):
         self.respond = lambda request: httpx.Response(200, stream=self.new_stream(), headers={'content-length': '123'})
@@ -227,7 +225,3 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             self.assertEqual((await self.client.get('/https://api.github.com/user')).status_code, 200)
         self.assertEqual((await self.client.get('/https://api.github.com/user')).status_code, 429)
-
-
-if __name__ == "__main__":
-    unittest.main()
