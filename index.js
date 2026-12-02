@@ -5,6 +5,7 @@ const HEALTH_TEXT = 'GitHub Proxy is running.';
 const FORBIDDEN_TEXT = 'Forbidden: Invalid resource target.';
 
 const OWNER_REPO = '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+';
+const BLOB_PATH = new RegExp(`^(/${OWNER_REPO}/)blob/`);
 const HOST_PATTERNS = [
   [['github.com'], new RegExp(`^/${OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)`, 'i')],
   [['raw.githubusercontent.com', 'raw.github.com'], new RegExp(`^/${OWNER_REPO}/.+`, 'i')],
@@ -55,10 +56,10 @@ export default {
     try {
       return await handle(request, env);
     } catch (error) {
-      console.error(JSON.stringify({
+      console.error({
         message: 'proxy request failed',
         error: error instanceof Error ? error.message : String(error),
-      }));
+      });
       return text('Proxy Error or Gateway Timeout', 502);
     }
   },
@@ -96,7 +97,7 @@ async function handle(request, env) {
   const target = parseTarget(current.href.slice(current.origin.length + 1));
   if (!target || !isAllowed(target)) return text(FORBIDDEN_TEXT, 403);
   if (target.hostname === 'github.com') {
-    target.pathname = target.pathname.replace('/blob/', '/raw/');
+    target.pathname = target.pathname.replace(BLOB_PATH, '$1raw/');
   }
 
   return proxy(request, target);
@@ -200,13 +201,13 @@ function clientIp(request) {
 }
 
 function allowRateLimit(ip, now = Date.now()) {
+  prune(globalRequests, RATE_LIMIT.globalWindowMs, now);
+  if (globalRequests.length >= RATE_LIMIT.globalMaxRequests) return false;
+
   for (const [key, bucket] of perIpRequests) {
     prune(bucket, RATE_LIMIT.ipWindowMs, now);
     if (!bucket.length) perIpRequests.delete(key);
   }
-  prune(globalRequests, RATE_LIMIT.globalWindowMs, now);
-  if (globalRequests.length >= RATE_LIMIT.globalMaxRequests) return false;
-
   const bucket = perIpRequests.get(ip) ?? [];
   if (bucket.length >= RATE_LIMIT.ipMaxRequests) return false;
 

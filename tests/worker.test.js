@@ -55,15 +55,15 @@ test('rewrites relative redirects to allowlisted resources without fetching them
     status: 302,
     headers: { location: '../raw/main/file' },
   }));
-  const response = await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/archive/main.zip'));
+  const response = await worker.fetch(new Request('https://proxy.test/https://github.com/user/blob/archive/main.zip'));
   assert.equal(response.status, 302);
-  assert.equal(response.headers.get('location'), '/https://github.com/user/repo/raw/main/file');
+  assert.equal(response.headers.get('location'), '/https://github.com/user/blob/raw/main/file');
   assert.equal(fetchMock.mock.callCount(), 1);
 });
 
 test('upgrades HTTP, rewrites blob paths, and drops forwarding headers', async t => {
   const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('ok'));
-  const request = new Request('https://proxy.test/http:/github.com/openai/openai/blob/main/README.md', {
+  const request = new Request('https://proxy.test/http:/github.com/user/blob/blob/main/README.md', {
     headers: {
       authorization: 'Bearer token',
       cookie: 'private=1',
@@ -73,7 +73,7 @@ test('upgrades HTTP, rewrites blob paths, and drops forwarding headers', async t
   });
   assert.equal((await worker.fetch(request)).status, 200);
   const [url, { headers }] = fetchMock.mock.calls[0].arguments;
-  assert.equal(url, 'https://github.com/openai/openai/raw/main/README.md');
+  assert.equal(url, 'https://github.com/user/blob/raw/main/README.md');
   assert.equal(headers.get('authorization'), 'Bearer token');
   assert.equal(headers.has('cookie'), false);
   assert.equal(headers.has('proxy-authorization'), false);

@@ -142,9 +142,12 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests, [])
 
     async def test_blob_rewrite_and_header_filtering(self):
-        response = await self.client.get('/http:/github.com/user/repo/blob/main/file', headers={'authorization': 'Bearer token', 'proxy-authorization': 'secret', 'cookie': 'private=1'})
+        response = await self.client.get(
+            '/http:/github.com/user/blob/blob/main/file',
+            headers={'authorization': 'Bearer token', 'proxy-authorization': 'secret', 'cookie': 'private=1'},
+        )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(str(self.requests[0].url), 'https://github.com/user/repo/raw/main/file')
+        self.assertEqual(str(self.requests[0].url), 'https://github.com/user/blob/raw/main/file')
         self.assertEqual(self.requests[0].headers['authorization'], 'Bearer token')
         self.assertNotIn('proxy-authorization', self.requests[0].headers)
         self.assertNotIn('cookie', self.requests[0].headers)
@@ -179,9 +182,9 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.respond = lambda request: httpx.Response(
             302, stream=self.new_stream(), headers={'location': '../raw/main/file'}
         )
-        response = await self.client.get('/https://github.com/user/repo/archive/main.zip')
+        response = await self.client.get('/https://github.com/user/blob/archive/main.zip')
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers['location'], '/https://github.com/user/repo/raw/main/file')
+        self.assertEqual(response.headers['location'], '/https://github.com/user/blob/raw/main/file')
         self.assertEqual(len(self.requests), 1)
         self.assertTrue(self.streams[0].closed)
 

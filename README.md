@@ -13,11 +13,11 @@ git clone https://proxy.example.com/https://github.com/user/repo.git
 
 ## 支持范围
 
-- GitHub Release、源码压缩包、单个文件、tags 和 Git smart HTTP。
+- GitHub Release、源码压缩包、单个文件、标签和 Git smart HTTP。
 - `raw.githubusercontent.com`、`raw.github.com`、`gist.githubusercontent.com`、`gist.github.com`。
 - `api.github.com`、`git.io`、`gitlab.com`、`gitlab.net`、`*.github.io`、`*.gitlab.io`。
 
-链接可以省略协议头。HTTP 自动升级为 HTTPS，GitHub `/blob/` 自动改写为 `/raw/`。项目文件夹不能直接下载。未列出的主机、非标准 HTTPS 端口和不匹配的 GitHub 路径返回 `403`。
+链接可省略协议头。HTTP 自动升级为 HTTPS。GitHub 文件页 `/所有者/仓库/blob/…` 会自动转为对应的原始文件下载。项目文件夹不能直接下载。未列出的主机、非标准 HTTPS 端口和不匹配的 GitHub 路径返回 `403`。
 
 首页接收 `/?q=<资源链接>`。健康检查地址为 `/healthz`。
 
@@ -56,9 +56,9 @@ docker run -d --name gh-proxy -p 80:80 --restart=always gh-proxy
 
 ## 限制
 
-- 每 IP 每分钟 10 次，每个进程或 Worker 实例每秒共 5 次代理请求，超限返回 `429`。计数存于内存，多进程或多实例之间不共享；首页、静态资源和健康检查不计数。
-- 请求或上游响应声明的 `Content-Length` 超过 100 MiB 时返回 `413`。未声明或无效的长度不触发此检查，流式传输不会累计检查总字节数。
-- 最多在服务端跟随 3 次 GitHub 官方下载域名重定向；白名单资源重定向会改写为代理链接，其它地址交由客户端处理。
+- 每 IP 每分钟 10 次，每进程或 Worker 实例每秒 5 次，超限返回 `429`。各实例独立计数。首页、静态资源和健康检查不计数。
+- 大小检查只读取请求和上游响应的有效 `Content-Length`。声明值超过 100 MiB 时返回 `413`。
+- 服务端最多跟随 3 次 GitHub 官方下载域名重定向。白名单资源重定向会改写为代理链接，其它地址交由客户端处理。
 - 首次上游请求保留 `Authorization`，服务端跟随下载重定向时移除。Cookie、代理认证和客户端转发头不会传给上游。
 
 ## 测试

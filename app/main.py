@@ -12,7 +12,6 @@ from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse,
 from starlette.background import BackgroundTask
 
 MAX_REDIRECTS = 3
-CHUNK_SIZE = 64 * 1024
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 HEALTH_TEXT = "GitHub Proxy is running."
 FORBIDDEN_TEXT = "Forbidden: Invalid resource target."
@@ -25,6 +24,7 @@ GLOBAL_MAX_REQUESTS = 5
 MAX_FILE_SIZE = 100 * 1024 * 1024
 
 OWNER_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+BLOB_PATH = re.compile(rf"^(/{OWNER_REPO}/)blob/")
 HOST_PATTERNS = [
     (("github.com",), re.compile(rf"^/{OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)", re.I)),
     (("raw.githubusercontent.com", "raw.github.com"), re.compile(rf"^/{OWNER_REPO}/.+", re.I)),
@@ -95,13 +95,14 @@ def client_ip(request: Request) -> str:
 
 def allow_request(ip: str, now: float | None = None) -> bool:
     now = time.monotonic() if now is None else now
+    _prune(_global_requests, GLOBAL_WINDOW_SECONDS, now)
+    if len(_global_requests) >= GLOBAL_MAX_REQUESTS:
+        return False
+
     for key, bucket in list(_per_ip_requests.items()):
         _prune(bucket, IP_WINDOW_SECONDS, now)
         if not bucket:
             del _per_ip_requests[key]
-    _prune(_global_requests, GLOBAL_WINDOW_SECONDS, now)
-    if len(_global_requests) >= GLOBAL_MAX_REQUESTS:
-        return False
     bucket = _per_ip_requests.setdefault(ip, deque())
     if len(bucket) >= IP_MAX_REQUESTS:
         return False
@@ -155,7 +156,10 @@ async def handler(request: Request, raw_target: str):
     if not target_url or not is_allowed(target_url):
         return PlainTextResponse(FORBIDDEN_TEXT, 403)
     if target_url.host == "github.com":
-        target_url = target_url.copy_with(path=target_url.path.replace("/blob/", "/raw/", 1))
+        path = target_url.path
+        download_path = BLOB_PATH.sub(r"\1raw/", path)
+        if download_path != path:
+            target_url = target_url.copy_with(path=download_path)
 
     try:
         return await proxy(request, target_url)
@@ -236,7 +240,7 @@ async def proxy(request: Request, target: httpx.URL, redirects: int = 0) -> Resp
         await response.aclose()
         return Response(status_code=response.status_code, headers=headers)
     return StreamingResponse(
-        response.aiter_raw(CHUNK_SIZE),
+        response.aiter_raw(),
         status_code=response.status_code,
         headers=headers,
         background=BackgroundTask(response.aclose),
