@@ -1,8 +1,47 @@
+import site from './site.json' with { type: 'json' };
+
 const MAX_REDIRECTS = 3;
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 const HEALTH_TEXT = 'GitHub Proxy is running.';
 const FORBIDDEN_TEXT = 'Forbidden: Invalid resource target.';
+const ROBOTS_TEXT = `User-agent: *\nAllow: /\n\nSitemap: ${site.origin}/sitemap.xml\n`;
+const XML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
+const sitemapEntries = Object.keys(site.pages).map(path => {
+  const location = (site.origin + path).replace(/[&<>"']/g, character => XML_ENTITIES[character]);
+  return `  <url><loc>${location}</loc></url>`;
+});
+const SITEMAP_XML = [
+  '<?xml version="1.0" encoding="UTF-8"?>',
+  '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+  ...sitemapEntries,
+  '</urlset>',
+  '',
+].join('\n');
+
+const API_CATALOG_PATH = '/.well-known/api-catalog';
+const API_CATALOG_TYPE = 'application/linkset+json';
+const API_CATALOG_LINK = `<${API_CATALOG_PATH}>; rel="api-catalog"; type="${API_CATALOG_TYPE}"`;
+const DISCOVERY_DOCUMENTS = {
+  '/openapi.json': { relation: 'service-desc', type: 'application/json' },
+  '/api-docs.md': { relation: 'service-doc', type: 'text/markdown' },
+  '/auth.md': { relation: 'describedby', type: 'text/markdown' },
+};
+const HOMEPAGE_LINKS = [
+  API_CATALOG_LINK,
+  ...Object.entries(DISCOVERY_DOCUMENTS).map(([path, { relation, type }]) =>
+    `<${path}>; rel="${relation}"; type="${type}"`
+  ),
+].join(', ');
+const API_CATALOG = JSON.stringify({
+  linkset: [{
+    anchor: `${site.origin}/`,
+    ...Object.fromEntries(Object.entries(DISCOVERY_DOCUMENTS).map(([path, { relation, type }]) =>
+      [relation, [{ href: `${site.origin}${path}`, type }]]
+    )),
+    status: [{ href: `${site.origin}/healthz`, type: 'text/plain' }],
+  }],
+});
 
 const OWNER_REPO = '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+';
 const BLOB_PATH = new RegExp(`^(/${OWNER_REPO}/)blob/`);
@@ -73,10 +112,38 @@ async function handle(request, env) {
       if (queryTarget) {
         return Response.redirect(`${current.origin}/${queryTarget.replace(/^\/+/, '')}`, 301);
       }
-      return env.ASSETS.fetch(new Request(`${current.origin}/index.html`, request));
     }
+    const head = request.method === 'HEAD';
     if (current.pathname === '/healthz') {
-      return text(request.method === 'HEAD' ? null : HEALTH_TEXT);
+      return text(head ? null : HEALTH_TEXT);
+    }
+    if (current.pathname === '/sitemap.xml') {
+      return text(head ? null : SITEMAP_XML, 200, { 'content-type': 'application/xml; charset=utf-8' });
+    }
+    if (current.pathname === '/robots.txt') {
+      return text(head ? null : ROBOTS_TEXT);
+    }
+    if (current.pathname === API_CATALOG_PATH) {
+      return text(head ? null : API_CATALOG, 200, {
+        'content-type': API_CATALOG_TYPE,
+        link: API_CATALOG_LINK,
+      });
+    }
+    const document = DISCOVERY_DOCUMENTS[current.pathname];
+    if (document) {
+      const asset = await env.ASSETS.fetch(request);
+      if (!asset.ok) return asset;
+      const response = new Response(asset.body, asset);
+      response.headers.set('content-type', `${document.type}; charset=utf-8`);
+      return response;
+    }
+    const page = site.pages[current.pathname];
+    if (page) {
+      const asset = await env.ASSETS.fetch(new Request(`${current.origin}/${page}`, request));
+      if (current.pathname !== '/') return asset;
+      const response = new Response(asset.body, asset);
+      response.headers.append('link', HOMEPAGE_LINKS);
+      return response;
     }
     if (['/index.html', '/github.svg'].includes(current.pathname)) {
       return env.ASSETS.fetch(request);

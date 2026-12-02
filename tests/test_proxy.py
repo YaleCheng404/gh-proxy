@@ -2,6 +2,7 @@ import unittest
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import httpx
 from starlette.datastructures import Headers
@@ -122,6 +123,28 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get('/', params={'q': '  //example.com/file  '}, follow_redirects=False)
         self.assertEqual(response.status_code, 301)
         self.assertEqual(response.headers['location'], 'http://testserver/example.com/file')
+        self.assertEqual(self.requests, [])
+
+    async def test_sitemap_and_robots_use_production_canonical_url(self):
+        sitemap = await self.client.get('/sitemap.xml')
+        self.assertEqual(sitemap.status_code, 200)
+        self.assertEqual(sitemap.headers['content-type'], 'application/xml')
+        xml = ElementTree.fromstring(sitemap.content)
+        namespace = '{http://www.sitemaps.org/schemas/sitemap/0.9}'
+        self.assertEqual(xml.tag, f'{namespace}urlset')
+        locations = [loc.text for loc in xml.findall(f'{namespace}url/{namespace}loc')]
+        self.assertIn('https://github.sukii.net/', locations)
+        self.assertTrue(all(loc.startswith('https://github.sukii.net/') for loc in locations))
+        self.assertNotIn('https://github.sukii.net/index.html', locations)
+        self.assertNotIn('https://github.sukii.net/healthz', locations)
+
+        robots = await self.client.get('/robots.txt')
+        self.assertEqual(robots.status_code, 200)
+        self.assertIn('Sitemap: https://github.sukii.net/sitemap.xml', robots.text.splitlines())
+        for path in ('/sitemap.xml', '/robots.txt'):
+            response = await self.client.head(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b'')
         self.assertEqual(self.requests, [])
 
     async def test_upstream_q_and_encoded_query_survive(self):

@@ -21,6 +21,8 @@ git clone https://proxy.example.com/https://github.com/user/repo.git
 
 首页接收 `/?q=<资源链接>`。健康检查地址为 `/healthz`。
 
+`site.json` 的 `pages` 将公开页面的规范路径映射到 `public/` 下的文件。发布或移除页面时更新对应条目，重新部署后 `/sitemap.xml` 会同步更新。
+
 ## Cloudflare Workers
 
 使用 Node.js 26 LTS 和 npm 12。具体版本见 `.node-version` 和 `package.json`。
@@ -31,6 +33,8 @@ npm run dev
 ```
 
 通过 `npm run deploy` 部署。首页和图标由 Workers Static Assets 提供。
+
+Workers 首页的 `Link` 响应头指向 `/.well-known/api-catalog`、`/openapi.json`、`/api-docs.md` 和 `/auth.md`。
 
 ## Python / Docker
 

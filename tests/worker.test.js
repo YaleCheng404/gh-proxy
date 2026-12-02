@@ -4,22 +4,38 @@ import { readFile } from 'node:fs/promises';
 
 import worker, { isAllowed, isTooLarge, parseTarget, allowRateLimit, resetRateLimits } from '../index.js';
 
-beforeEach(() => resetRateLimits());
-
-test('serves the shared homepage and assets without using proxy quota', async () => {
-  const env = { ASSETS: { async fetch(request) {
+const assetEnv = {
+  ASSETS: { async fetch(request) {
     const file = new URL(request.url).pathname.slice(1);
     return new Response(request.method === 'HEAD' ? null : await readFile(new URL(`../public/${file}`, import.meta.url)), {
       headers: { 'content-type': file.endsWith('.svg') ? 'image/svg+xml' : 'text/html' },
     });
-  } } };
+  } },
+};
+
+beforeEach(() => resetRateLimits());
+
+test('serves the shared homepage and assets without using proxy quota', async () => {
   for (let i = 0; i < 12; i++) {
-    const response = await worker.fetch(new Request('https://proxy.test/'), env);
+    const response = await worker.fetch(new Request('https://proxy.test/'), assetEnv);
     assert.equal(response.status, 200);
+    assert.match(response.headers.get('link'), /<\/\.well-known\/api-catalog>; rel="api-catalog"/);
     assert.match(await response.text(), /GitHub Accelerator/);
   }
-  assert.equal(await (await worker.fetch(new Request('https://proxy.test/', { method: 'HEAD' }), env)).text(), '');
-  assert.match(await (await worker.fetch(new Request('https://proxy.test/github.svg'), env)).text(), /<svg/);
+  const homepage = await worker.fetch(new Request('https://proxy.test/', { method: 'HEAD' }), assetEnv);
+  assert.equal(homepage.status, 200);
+  assert.equal(homepage.headers.get('content-type'), 'text/html');
+  const links = homepage.headers.get('link');
+  for (const link of [
+    '</.well-known/api-catalog>; rel="api-catalog"',
+    '</openapi.json>; rel="service-desc"',
+    '</api-docs.md>; rel="service-doc"',
+    '</auth.md>; rel="describedby"',
+  ]) {
+    assert.ok(links.includes(link), link);
+  }
+  assert.equal(await homepage.text(), '');
+  assert.match(await (await worker.fetch(new Request('https://proxy.test/github.svg'), assetEnv)).text(), /<svg/);
   assert.equal(allowRateLimit('unknown'), true);
 });
 
@@ -28,6 +44,68 @@ test('returns a separate health status', async () => {
   assert.equal(response.status, 200);
   assert.equal(await response.text(), 'GitHub Proxy is running.');
   assert.equal(await (await worker.fetch(new Request('https://proxy.test/healthz', { method: 'HEAD' }))).text(), '');
+});
+
+test('serves the sitemap and robots.txt with the production canonical URL', async () => {
+  const sitemap = await worker.fetch(new Request('https://proxy.test/sitemap.xml'));
+  assert.equal(sitemap.status, 200);
+  assert.match(sitemap.headers.get('content-type'), /^application\/xml\b/);
+  const xml = await sitemap.text();
+  assert.match(xml, /xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9"/);
+  assert.ok(xml.includes('<url><loc>https://github.sukii.net/</loc></url>'));
+  assert.doesNotMatch(xml, /index\.html|healthz|proxy\.test/);
+
+  const robots = await worker.fetch(new Request('https://proxy.test/robots.txt'));
+  assert.equal(robots.status, 200);
+  assert.match(await robots.text(), /^Sitemap: https:\/\/github\.sukii\.net\/sitemap\.xml$/m);
+  for (const path of ['/sitemap.xml', '/robots.txt']) {
+    const response = await worker.fetch(new Request(`https://proxy.test${path}`, { method: 'HEAD' }));
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), '');
+  }
+});
+
+test('publishes an API linkset and serves each linked resource', async () => {
+  const origin = 'https://github.sukii.net';
+  const response = await worker.fetch(new Request('https://proxy.test/.well-known/api-catalog'));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/linkset+json');
+  const { linkset } = await response.json();
+  assert.deepEqual(linkset, [{
+    anchor: origin + '/',
+    'service-desc': [{ href: origin + '/openapi.json', type: 'application/json' }],
+    'service-doc': [{ href: origin + '/api-docs.md', type: 'text/markdown' }],
+    describedby: [{ href: origin + '/auth.md', type: 'text/markdown' }],
+    status: [{ href: origin + '/healthz', type: 'text/plain' }],
+  }]);
+
+  const api = linkset[0];
+  for (const relation of ['service-desc', 'service-doc', 'describedby', 'status']) {
+    const { href, type } = api[relation][0];
+    const url = 'https://proxy.test' + new URL(href).pathname;
+    const document = await worker.fetch(new Request(url), assetEnv);
+    assert.equal(document.status, 200, relation);
+    assert.equal(document.headers.get('content-type').split(';')[0], type);
+    const content = await document.text();
+    if (relation === 'service-desc') {
+      const spec = JSON.parse(content);
+      assert.match(spec.openapi, /^3\.1\./);
+      assert.ok(spec.paths['/api.github.com/repos/{owner}/{repo}'].get);
+    } else if (relation === 'describedby') {
+      assert.match(content, /^# [^\r\n]*auth\.md/m);
+    } else {
+      assert.ok(content);
+    }
+    const head = await worker.fetch(new Request(url, { method: 'HEAD' }), assetEnv);
+    assert.equal(head.status, 200, relation);
+    assert.equal(await head.text(), '');
+  }
+
+  const head = await worker.fetch(new Request('https://proxy.test/.well-known/api-catalog', { method: 'HEAD' }));
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-type'), 'application/linkset+json');
+  assert.match(head.headers.get('link'), /<\/\.well-known\/api-catalog>; rel="api-catalog"/);
+  assert.equal(await head.text(), '');
 });
 
 test('keeps query redirects on the proxy origin', async () => {

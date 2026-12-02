@@ -1,10 +1,12 @@
+import json
 import re
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from html import escape
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -16,6 +18,16 @@ METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 HEALTH_TEXT = "GitHub Proxy is running."
 FORBIDDEN_TEXT = "Forbidden: Invalid resource target."
 PUBLIC_DIR = Path(__file__).resolve().parent.parent / "public"
+SITE = json.loads((PUBLIC_DIR.parent / "site.json").read_text(encoding="utf-8"))
+SITE_ORIGIN = SITE["origin"]
+PUBLIC_PAGES = {unquote(path): filename for path, filename in SITE["pages"].items()}
+ROBOTS_TEXT = f"User-agent: *\nAllow: /\n\nSitemap: {SITE_ORIGIN}/sitemap.xml\n"
+SITEMAP_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+    + "".join(f"  <url><loc>{escape(SITE_ORIGIN + path)}</loc></url>\n" for path in SITE["pages"])
+    + "</urlset>\n"
+)
 
 IP_WINDOW_SECONDS = 60
 IP_MAX_REQUESTS = 10
@@ -125,12 +137,22 @@ async def index(request: Request, q: str | None = None):
     target = (q or "").strip()
     if target:
         return RedirectResponse(f"{str(request.base_url).rstrip('/')}/{target.lstrip('/')}", 301)
-    return FileResponse(PUBLIC_DIR / "index.html")
+    return FileResponse(PUBLIC_DIR / PUBLIC_PAGES["/"])
 
 
 @app.api_route("/healthz", methods=["GET", "HEAD"])
 async def health(request: Request):
     return PlainTextResponse("" if request.method == "HEAD" else HEALTH_TEXT)
+
+
+@app.api_route("/sitemap.xml", methods=["GET", "HEAD"])
+async def sitemap():
+    return Response(SITEMAP_XML, media_type="application/xml")
+
+
+@app.api_route("/robots.txt", methods=["GET", "HEAD"])
+async def robots():
+    return PlainTextResponse(ROBOTS_TEXT)
 
 
 @app.api_route("/index.html", methods=["GET", "HEAD"])
@@ -145,6 +167,11 @@ async def icon():
 
 @app.api_route("/{raw_target:path}", methods=METHODS)
 async def handler(request: Request, raw_target: str):
+    if request.method in {"GET", "HEAD"}:
+        page = PUBLIC_PAGES.get(f"/{raw_target}")
+        if page:
+            return FileResponse(PUBLIC_DIR / page)
+
     if not allow_request(client_ip(request)):
         return PlainTextResponse("Too Many Requests", 429, headers={"retry-after": "1"})
     if is_too_large(request.headers.get("content-length")):

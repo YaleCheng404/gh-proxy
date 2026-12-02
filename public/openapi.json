@@ -1,0 +1,97 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "GitHub Accelerator Proxy",
+    "version": "1.0.0",
+    "description": "Proxies supported GitHub and GitLab resources. Append the upstream URL after the service origin to forward a request. The repository lookup below is an example of a direct proxy route."
+  },
+  "servers": [{ "url": "/" }],
+  "externalDocs": {
+    "description": "Proxy URL format, supported targets, and authentication",
+    "url": "/api-docs.md"
+  },
+  "paths": {
+    "/": {
+      "get": {
+        "operationId": "getProxyHomepageOrRedirect",
+        "summary": "Open the homepage or redirect to a proxy URL",
+        "description": "A non-empty q value redirects to the proxy URL. The proxy validates the upstream target when the client follows the redirect.",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Upstream resource URL",
+            "schema": { "type": "string" },
+            "example": "https://api.github.com/repos/octocat/Hello-World"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Proxy homepage",
+            "content": { "text/html": { "schema": { "type": "string" } } }
+          },
+          "301": {
+            "description": "Proxy URL for the requested resource",
+            "headers": {
+              "Location": { "schema": { "type": "string", "format": "uri" } }
+            }
+          }
+        }
+      }
+    },
+    "/api.github.com/repos/{owner}/{repo}": {
+      "get": {
+        "operationId": "getGitHubRepository",
+        "summary": "Fetch repository metadata from the GitHub API",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "example": "octocat"
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "example": "Hello-World"
+          }
+        ],
+        "security": [{}, { "githubBearer": [] }],
+        "responses": {
+          "200": {
+            "description": "Repository metadata returned by GitHub",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "403": { "description": "Target rejected by the proxy or access forbidden by GitHub" },
+          "429": { "description": "Proxy or upstream rate limit exceeded" },
+          "502": { "description": "Upstream request failed" },
+          "default": { "description": "Other upstream status or proxy error" }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "getProxyHealth",
+        "summary": "Check that the proxy responds",
+        "responses": {
+          "200": {
+            "description": "Proxy is running",
+            "content": { "text/plain": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "githubBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An access token issued by GitHub and forwarded to api.github.com."
+      }
+    }
+  }
+}
