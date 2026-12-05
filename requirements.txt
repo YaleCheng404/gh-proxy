@@ -1,5 +1,5 @@
 # Direct dependencies
-fastapi==0.165.0
+fastapi==0.165.1
 httpx==0.29.0
 uvicorn==0.55.0
 
@@ -11,8 +11,8 @@ certifi==2026.11.20
 click==8.5.1
 h11==0.16.0
 httpcore==1.0.9
-idna==3.20
-opentelemetry-api==1.45.3
+idna==3.21
+opentelemetry-api==1.46.1
 pydantic==2.14.4
 pydantic-core==2.50.5
 starlette==1.10.0

@@ -3,9 +3,7 @@ import site from './site.json' with { type: 'json' };
 const MAX_REDIRECTS = 3;
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
-const HEALTH_TEXT = 'GitHub Proxy is running.';
 const FORBIDDEN_TEXT = 'Forbidden: Invalid resource target.';
-const ROBOTS_TEXT = `User-agent: *\nAllow: /\n\nSitemap: ${site.origin}/sitemap.xml\n`;
 const XML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
 const sitemapEntries = Object.keys(site.pages).map(path => {
   const location = (site.origin + path).replace(/[&<>"']/g, character => XML_ENTITIES[character]);
@@ -42,6 +40,15 @@ const API_CATALOG = JSON.stringify({
     status: [{ href: `${site.origin}/healthz`, type: 'text/plain' }],
   }],
 });
+const SITE_RESPONSES = {
+  '/healthz': { body: 'GitHub Proxy is running.' },
+  '/robots.txt': { body: `User-agent: *\nAllow: /\n\nSitemap: ${site.origin}/sitemap.xml\n` },
+  '/sitemap.xml': { body: SITEMAP_XML, headers: { 'content-type': 'application/xml; charset=utf-8' } },
+  [API_CATALOG_PATH]: {
+    body: API_CATALOG,
+    headers: { 'content-type': API_CATALOG_TYPE, link: API_CATALOG_LINK },
+  },
+};
 
 const OWNER_REPO = '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+';
 const BLOB_PATH = new RegExp(`^(/${OWNER_REPO}/)blob/`);
@@ -106,30 +113,19 @@ export default {
 
 async function handle(request, env) {
   const current = new URL(request.url);
+  const { origin, pathname } = current;
   if (['GET', 'HEAD'].includes(request.method)) {
-    if (current.pathname === '/') {
+    if (pathname === '/') {
       const queryTarget = current.searchParams.get('q')?.trim();
       if (queryTarget) {
-        return Response.redirect(`${current.origin}/${queryTarget.replace(/^\/+/, '')}`, 301);
+        return Response.redirect(`${origin}/${queryTarget.replace(/^\/+/, '')}`, 301);
       }
     }
-    const head = request.method === 'HEAD';
-    if (current.pathname === '/healthz') {
-      return text(head ? null : HEALTH_TEXT);
+    const siteResponse = SITE_RESPONSES[pathname];
+    if (siteResponse) {
+      return text(request.method === 'HEAD' ? null : siteResponse.body, 200, siteResponse.headers);
     }
-    if (current.pathname === '/sitemap.xml') {
-      return text(head ? null : SITEMAP_XML, 200, { 'content-type': 'application/xml; charset=utf-8' });
-    }
-    if (current.pathname === '/robots.txt') {
-      return text(head ? null : ROBOTS_TEXT);
-    }
-    if (current.pathname === API_CATALOG_PATH) {
-      return text(head ? null : API_CATALOG, 200, {
-        'content-type': API_CATALOG_TYPE,
-        link: API_CATALOG_LINK,
-      });
-    }
-    const document = DISCOVERY_DOCUMENTS[current.pathname];
+    const document = DISCOVERY_DOCUMENTS[pathname];
     if (document) {
       const asset = await env.ASSETS.fetch(request);
       if (!asset.ok) return asset;
@@ -137,15 +133,15 @@ async function handle(request, env) {
       response.headers.set('content-type', `${document.type}; charset=utf-8`);
       return response;
     }
-    const page = site.pages[current.pathname];
+    const page = site.pages[pathname];
     if (page) {
-      const asset = await env.ASSETS.fetch(new Request(`${current.origin}/${page}`, request));
-      if (current.pathname !== '/') return asset;
+      const asset = await env.ASSETS.fetch(new Request(`${origin}/${page}`, request));
+      if (pathname !== '/') return asset;
       const response = new Response(asset.body, asset);
       response.headers.append('link', HOMEPAGE_LINKS);
       return response;
     }
-    if (['/index.html', '/github.svg'].includes(current.pathname)) {
+    if (['/index.html', '/github.svg'].includes(pathname)) {
       return env.ASSETS.fetch(request);
     }
   }
@@ -161,7 +157,7 @@ async function handle(request, env) {
     return preflight(request);
   }
 
-  const target = parseTarget(current.href.slice(current.origin.length + 1));
+  const target = parseTarget(current.href.slice(origin.length + 1));
   if (!target || !isAllowed(target)) return text(FORBIDDEN_TEXT, 403);
   if (target.hostname === 'github.com') {
     target.pathname = target.pathname.replace(BLOB_PATH, '$1raw/');

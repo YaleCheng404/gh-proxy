@@ -15,6 +15,6 @@ For GET requests, the homepage also accepts an encoded upstream URL in `/?q=<url
 - Raw GitHub files, Gists, and the GitHub API.
 - GitLab, GitHub Pages, GitLab Pages, and `git.io` links.
 
-The proxy forwards the request method and generally returns the upstream status and body. Use `/healthz` to check the proxy itself. The proxy can return `403` for unsupported targets, `413` when a declared body size exceeds 100 MiB, `429` when the proxy rate limit is reached, and `502` when an upstream request fails.
+The proxy forwards the request method and generally returns the upstream status and body. `/healthz` checks the proxy itself. Proxy errors include `403` for unsupported targets, `413` for declared lengths over 100 MiB, `429` for rate limits, and `502` for failed upstream requests.
 
-For client integration, use the [OpenAPI document](/openapi.json) and the [agent authentication guide](/auth.md).
+See the [OpenAPI document](/openapi.json) and [authentication guide](/auth.md).

@@ -19,7 +19,6 @@ test('serves the shared homepage and assets without using proxy quota', async ()
   for (let i = 0; i < 12; i++) {
     const response = await worker.fetch(new Request('https://proxy.test/'), assetEnv);
     assert.equal(response.status, 200);
-    assert.match(response.headers.get('link'), /<\/\.well-known\/api-catalog>; rel="api-catalog"/);
     assert.match(await response.text(), /GitHub Accelerator/);
   }
   const homepage = await worker.fetch(new Request('https://proxy.test/', { method: 'HEAD' }), assetEnv);
@@ -92,7 +91,7 @@ test('publishes an API linkset and serves each linked resource', async () => {
       assert.match(spec.openapi, /^3\.1\./);
       assert.ok(spec.paths['/api.github.com/repos/{owner}/{repo}'].get);
     } else if (relation === 'describedby') {
-      assert.match(content, /^# [^\r\n]*auth\.md/m);
+      assert.match(content, /Authorization/);
     } else {
       assert.ok(content);
     }

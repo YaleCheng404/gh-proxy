@@ -3,7 +3,7 @@
   "info": {
     "title": "GitHub Accelerator Proxy",
     "version": "1.0.0",
-    "description": "Proxies supported GitHub and GitLab resources. Append the upstream URL after the service origin to forward a request. The repository lookup below is an example of a direct proxy route."
+    "description": "Append a supported GitHub or GitLab URL after the proxy origin to forward a request."
   },
   "servers": [{ "url": "/" }],
   "externalDocs": {

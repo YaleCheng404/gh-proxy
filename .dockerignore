@@ -1,7 +1,6 @@
 *
 !requirements.txt
+!site.json
 !app/
 !app/main.py
-!public/
-!public/index.html
-!public/github.svg
+!public/**

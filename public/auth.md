@@ -1,6 +1,4 @@
-# GitHub Accelerator auth.md
-
-This guide is for agents fetching GitHub and GitLab resources through `https://github.sukii.net`.
+# Proxy authentication
 
 ## Anonymous access
 
@@ -11,9 +9,7 @@ GET /api.github.com/repos/octocat/Hello-World HTTP/1.1
 Host: github.sukii.net
 ```
 
-## Upstream credential provisioning
-
-For private REST API requests, provision credentials in the upstream account with permission to read the target resource.
+## Private API requests
 
 - For GitHub, create a personal access token in [GitHub token settings](https://github.com/settings/personal-access-tokens). Send `Authorization: Bearer <github-token>` on the request whose upstream is `api.github.com`.
 - For GitLab.com, create a personal access token in [GitLab token settings](https://gitlab.com/-/user_settings/personal_access_tokens). Send `Authorization: Bearer <gitlab-token>` on the request whose upstream is `gitlab.com/api/v4/...`.

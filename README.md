@@ -21,7 +21,7 @@ git clone https://proxy.example.com/https://github.com/user/repo.git
 
 首页接收 `/?q=<资源链接>`。健康检查地址为 `/healthz`。
 
-`site.json` 的 `pages` 将公开页面的规范路径映射到 `public/` 下的文件。发布或移除页面时更新对应条目，重新部署后 `/sitemap.xml` 会同步更新。
+`/robots.txt` 指向 `/sitemap.xml`。站点地图使用 `site.json` 中的规范域名和页面路径。
 
 ## Cloudflare Workers
 
