@@ -32,7 +32,7 @@ npm ci
 npm run dev
 ```
 
-通过 `npm run deploy` 部署。首页和图标由 Workers Static Assets 提供。
+通过 `npm run deploy` 部署。
 
 Workers 首页的 `Link` 响应头指向 `/.well-known/api-catalog`、`/openapi.json`、`/api-docs.md` 和 `/auth.md`。
 
@@ -51,8 +51,6 @@ python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-容器内的服务监听 80 端口。
-
 ```bash
 docker build -t gh-proxy .
 docker run -d --name gh-proxy -p 80:80 --restart=always gh-proxy
@@ -60,8 +58,8 @@ docker run -d --name gh-proxy -p 80:80 --restart=always gh-proxy
 
 ## 限制
 
-- 每 IP 每分钟 10 次，每进程或 Worker 实例每秒 5 次，超限返回 `429`。各实例独立计数。首页、静态资源和健康检查不计数。
-- 大小检查只读取请求和上游响应的有效 `Content-Length`。声明值超过 100 MiB 时返回 `413`。
+- 每 IP 每分钟 10 次，每进程或 Worker 实例每秒 5 次，超限返回 `429`。站点页面、元数据和健康检查免限流。
+- 请求或上游响应的 `Content-Length` 声明超过 100 MiB 时返回 `413`。
 - 服务端最多跟随 3 次 GitHub 官方下载域名重定向。白名单资源重定向会改写为代理链接，其它地址交由客户端处理。
 - 首次上游请求保留 `Authorization`，服务端跟随下载重定向时移除。Cookie、代理认证和客户端转发头不会传给上游。
 

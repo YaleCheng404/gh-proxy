@@ -2,7 +2,6 @@ import site from './site.json' with { type: 'json' };
 
 const MAX_REDIRECTS = 3;
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
-const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 const FORBIDDEN_TEXT = 'Forbidden: Invalid resource target.';
 const XML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
 const sitemapEntries = Object.keys(site.pages).map(path => {
@@ -154,7 +153,15 @@ async function handle(request, env) {
   }
 
   if (request.method === 'OPTIONS' && request.headers.has('access-control-request-headers')) {
-    return preflight(request);
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS',
+        'access-control-allow-headers': request.headers.get('access-control-request-headers') || '*',
+        'access-control-max-age': '1728000',
+      },
+    });
   }
 
   const target = parseTarget(current.href.slice(origin.length + 1));
@@ -231,18 +238,6 @@ async function proxy(request, target, redirects = 0) {
     status: upstream.status,
     statusText: upstream.statusText,
     headers,
-  });
-}
-
-function preflight(request) {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      'access-control-allow-origin': '*',
-      'access-control-allow-methods': METHODS.join(','),
-      'access-control-allow-headers': request.headers.get('access-control-request-headers') || '*',
-      'access-control-max-age': '1728000',
-    },
   });
 }
 

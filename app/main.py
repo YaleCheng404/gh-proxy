@@ -177,7 +177,12 @@ async def handler(request: Request, raw_target: str):
     if is_too_large(request.headers.get("content-length")):
         return PlainTextResponse("Request Entity Too Large", 413)
     if request.method == "OPTIONS" and "access-control-request-headers" in request.headers:
-        return preflight(request)
+        return Response(status_code=204, headers={
+            "access-control-allow-origin": "*",
+            "access-control-allow-methods": ",".join(METHODS),
+            "access-control-allow-headers": request.headers["access-control-request-headers"],
+            "access-control-max-age": "1728000",
+        })
 
     target_url = parse_target(raw_target, request.url.query)
     if not target_url or not is_allowed(target_url):
@@ -272,12 +277,3 @@ async def proxy(request: Request, target: httpx.URL, redirects: int = 0) -> Resp
         headers=headers,
         background=BackgroundTask(response.aclose),
     )
-
-
-def preflight(request: Request) -> Response:
-    return Response(status_code=204, headers={
-        "access-control-allow-origin": "*",
-        "access-control-allow-methods": ",".join(METHODS),
-        "access-control-allow-headers": request.headers.get("access-control-request-headers", "*"),
-        "access-control-max-age": "1728000",
-    })

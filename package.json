@@ -13,10 +13,10 @@
     "test": "node --test"
   },
   "devDependencies": {
-    "wrangler": "4.171.0"
+    "wrangler": "4.173.1"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261201.1": true
+    "workerd@1.20261208.1": true
   }
 }
