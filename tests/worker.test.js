@@ -2,7 +2,64 @@ import assert from 'node:assert/strict';
 import test, { beforeEach } from 'node:test';
 import { readFile } from 'node:fs/promises';
 
-import worker, { isAllowed, isTooLarge, parseTarget, allowRateLimit, resetRateLimits } from '../index.js';
+import worker, { isAllowed, isTooLarge, parseTarget, allowRateLimit, resetRateLimits, resetSocketFallback } from '../index.js';
+import { socketFetch, setSocketConnector } from '../socket-fetch.js';
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function createMockSocket(chunks, onWrite) {
+  let closed = false;
+  const written = [];
+  const queue = chunks.map(chunk => (typeof chunk === 'string' ? encoder.encode(chunk) : chunk));
+  const socket = {
+    get closedState() { return closed; },
+    written,
+    readable: new ReadableStream({
+      pull(controller) {
+        if (queue.length === 0) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(queue.shift());
+      },
+      cancel() {
+        closed = true;
+      },
+    }),
+    writable: new WritableStream({
+      write(chunk) {
+        const copy = new Uint8Array(chunk);
+        written.push(copy);
+        onWrite?.(copy);
+      },
+    }),
+    close() {
+      closed = true;
+    },
+  };
+  return socket;
+}
+
+function splitBytes(text, size = 1) {
+  const bytes = encoder.encode(text);
+  const out = [];
+  for (let i = 0; i < bytes.byteLength; i += size) {
+    out.push(bytes.slice(i, i + size));
+  }
+  return out;
+}
+
+function concatBytes(parts) {
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
 
 const assetEnv = {
   ASSETS: { async fetch(request) {
@@ -13,7 +70,11 @@ const assetEnv = {
   } },
 };
 
-beforeEach(() => resetRateLimits());
+beforeEach(() => {
+  resetRateLimits();
+  resetSocketFallback();
+  setSocketConnector(null);
+});
 
 test('serves the shared homepage and assets without using proxy quota', async () => {
   for (let i = 0; i < 12; i++) {
@@ -311,5 +372,243 @@ test('accepts the size boundary and ignores malformed lengths', () => {
   assert.equal(isTooLarge('104857600'), false);
   assert.equal(isTooLarge('104857601'), true);
   for (const length of [null, '', 'invalid', '-1', '1e100', '1.5']) assert.equal(isTooLarge(length), false);
+});
+
+test('falls back to cloudflare:sockets on 525 and follows redirect via native fetch', async t => {
+  const releaseUrl = 'https://github.com/YaleCheng404/AutoSplatoon/releases/download/v2.0.0/SHA256SUMS.txt';
+  const assetUrl = 'https://release-assets.githubusercontent.com/asset/SHA256SUMS.txt';
+  let socketRef;
+  const sockets = [];
+  setSocketConnector((address, options) => {
+    assert.deepEqual(address, { hostname: 'github.com', port: 443 });
+    assert.deepEqual(options, { secureTransport: 'on', allowHalfOpen: false });
+    socketRef = createMockSocket([
+      `HTTP/1.1 302 Found\r\nLocation: ${assetUrl}\r\nContent-Length: 0\r\n\r\n`,
+    ]);
+    sockets.push(socketRef);
+    return socketRef;
+  });
+
+  const fetchMock = t.mock.method(globalThis, 'fetch', async url => {
+    if (url === releaseUrl) return new Response('cf 525', { status: 525 });
+    if (url === assetUrl) return new Response('checksum-body', { status: 200 });
+    throw new Error(`unexpected fetch: ${url}`);
+  });
+
+  const response = await worker.fetch(new Request('https://proxy.test/' + releaseUrl));
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'checksum-body');
+  assert.equal(response.headers.get('access-control-allow-origin'), '*');
+  assert.deepEqual(fetchMock.mock.calls.map(call => call.arguments[0]), [releaseUrl, assetUrl]);
+  assert.equal(sockets.length, 1);
+  assert.equal(socketRef.closedState, true);
+  const sent = decoder.decode(concatBytes(socketRef.written));
+  assert.match(sent, /^GET \/YaleCheng404\/AutoSplatoon\/releases\/download\/v2\.0\.0\/SHA256SUMS\.txt HTTP\/1\.1\r\n/);
+  assert.match(sent, /\r\nHost: github\.com\r\n/);
+  assert.match(sent, /\r\nConnection: close\r\n/);
+  assert.match(sent, /\r\nAccept-Encoding: identity\r\n/);
+});
+
+test('caches 525 hosts so subsequent GET and streaming POST bypass fetch', async t => {
+  const getUrl = 'https://github.com/user/repo/archive/main.zip';
+  const gitUrl = 'https://github.com/user/repo.git/git-upload-pack';
+  const sockets = [];
+  setSocketConnector(() => {
+    const s = createMockSocket([
+      'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok',
+    ]);
+    sockets.push(s);
+    return s;
+  });
+
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('cf 525', { status: 525 }));
+
+  const first = await worker.fetch(new Request('https://proxy.test/' + getUrl));
+  assert.equal(await first.text(), 'ok');
+  assert.equal(fetchMock.mock.callCount(), 1);
+
+  const second = await worker.fetch(new Request('https://proxy.test/' + getUrl));
+  assert.equal(await second.text(), 'ok');
+  assert.equal(fetchMock.mock.callCount(), 1);
+
+  const streamBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('git-pkt'));
+      controller.close();
+    },
+  });
+  const third = await worker.fetch(new Request('https://proxy.test/' + gitUrl, {
+    method: 'POST',
+    body: streamBody,
+    duplex: 'half',
+  }));
+  assert.equal(await third.text(), 'ok');
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.equal(sockets.length, 3);
+  assert.ok(sockets.every(s => s.closedState));
+
+  const postRaw = decoder.decode(concatBytes(sockets[2].written));
+  assert.match(postRaw, /\r\nTransfer-Encoding: chunked\r\n/);
+  assert.ok(postRaw.endsWith('\r\n\r\n7\r\ngit-pkt\r\n0\r\n\r\n'));
+});
+
+test('replays small POST bodies with Content-Length on 525', async t => {
+  const url = 'https://github.com/user/repo.git/git-upload-pack';
+  let socketRef;
+  setSocketConnector(() => {
+    socketRef = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npack']);
+    return socketRef;
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response('cf 525', { status: 525 }));
+
+  const response = await worker.fetch(new Request('https://proxy.test/' + url, {
+    method: 'POST',
+    body: 'hello-git',
+    headers: { 'content-length': '9' },
+  }));
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'pack');
+  const sent = decoder.decode(concatBytes(socketRef.written));
+  assert.match(sent, /\r\nContent-Length: 9\r\n/);
+  assert.ok(sent.endsWith('\r\n\r\nhello-git'));
+  assert.equal(socketRef.closedState, true);
+});
+
+test('remembers host and returns 525 for unbuffered streaming POST without Content-Length', async t => {
+  const url = 'https://github.com/user/repo.git/git-upload-pack';
+  let socketCalls = 0;
+  setSocketConnector(() => {
+    socketCalls++;
+    return createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok']);
+  });
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('cf 525', { status: 525 }));
+
+  const streamBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('part'));
+      controller.close();
+    },
+  });
+  const first = await worker.fetch(new Request('https://proxy.test/' + url, {
+    method: 'POST',
+    body: streamBody,
+    duplex: 'half',
+  }));
+  assert.equal(first.status, 525);
+  assert.equal(socketCalls, 0);
+
+  const second = await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/raw/main/file'));
+  assert.equal(second.status, 200);
+  assert.equal(await second.text(), 'ok');
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.equal(socketCalls, 1);
+});
+
+test('socketFetch decodes chunked responses across 1-byte reads with extensions and trailers', async () => {
+  const raw = [
+    'HTTP/1.1 200 OK',
+    'Transfer-Encoding: chunked',
+    'Content-Type: text/plain',
+    '',
+    '5;ext=1',
+    'hello',
+    '6',
+    ' world',
+    '0',
+    'X-Checksum: abc',
+    '',
+    '',
+  ].join('\r\n');
+  const sock = createMockSocket(splitBytes(raw, 1));
+  const response = await socketFetch(new URL('https://github.com/test'), {}, () => sock);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.has('transfer-encoding'), false);
+  assert.equal(response.headers.has('content-length'), false);
+  assert.equal(await response.text(), 'hello world');
+  assert.equal(sock.closedState, true);
+});
+
+test('socketFetch handles Content-Length 0, multi-chunk, and close-delimited bodies', async () => {
+  const emptySock = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n']);
+  const emptyRes = await socketFetch(new URL('https://github.com/empty'), {}, () => emptySock);
+  assert.equal(await emptyRes.text(), '');
+  assert.equal(emptySock.closedState, true);
+
+  const fixedSock = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhel', 'lo ', 'world']);
+  const fixedRes = await socketFetch(new URL('https://github.com/fixed'), {}, () => fixedSock);
+  assert.equal(await fixedRes.text(), 'hello world');
+  assert.equal(fixedSock.closedState, true);
+
+  const closeSock = createMockSocket(['HTTP/1.1 200 OK\r\n\r\nalpha', 'beta']);
+  const closeRes = await socketFetch(new URL('https://github.com/close'), {}, () => closeSock);
+  assert.equal(await closeRes.text(), 'alphabeta');
+  assert.equal(closeSock.closedState, true);
+});
+
+test('socketFetch skips 100 Continue and closes immediately for HEAD and 204', async () => {
+  const contSock = createMockSocket([
+    'HTTP/1.1 100 Continue\r\n\r\n',
+    'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok',
+  ]);
+  const contRes = await socketFetch(new URL('https://github.com/cont'), {}, () => contSock);
+  assert.equal(contRes.status, 200);
+  assert.equal(await contRes.text(), 'ok');
+  assert.equal(contSock.closedState, true);
+
+  const headSock = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n']);
+  const headRes = await socketFetch(new URL('https://github.com/head'), { method: 'HEAD' }, () => headSock);
+  assert.equal(headRes.headers.get('content-length'), '999');
+  assert.equal(await headRes.text(), '');
+  assert.equal(headSock.closedState, true);
+
+  const noContentSock = createMockSocket(['HTTP/1.1 204 No Content\r\n\r\n']);
+  const noContentRes = await socketFetch(new URL('https://github.com/204'), {}, () => noContentSock);
+  assert.equal(noContentRes.status, 204);
+  assert.equal(await noContentRes.text(), '');
+  assert.equal(noContentSock.closedState, true);
+});
+
+test('socketFetch preserves multi-value headers, drops CRLF headers, and proxy strips Set-Cookie', async t => {
+  const sock = createMockSocket([
+    'HTTP/1.1 200 OK\r\nVary: Accept\r\nVary: User-Agent\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 2\r\n\r\nok',
+  ]);
+  setSocketConnector(() => sock);
+  t.mock.method(globalThis, 'fetch', async () => new Response('cf 525', { status: 525 }));
+
+  const response = await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/raw/main/file', {
+    headers: { 'x-safe': 'ok' },
+  }));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('vary'), 'Accept, User-Agent');
+  assert.equal(response.headers.has('set-cookie'), false);
+  assert.equal(await response.text(), 'ok');
+
+  const injectSock = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n']);
+  await socketFetch(new URL('https://github.com/safe'), {
+    headers: [['x-bad', 'line1\r\nX-Injected: yes'], ['x-good', 'yes']],
+  }, () => injectSock);
+  const sent = decoder.decode(concatBytes(injectSock.written));
+  assert.equal(sent.includes('X-Injected'), false);
+  assert.match(sent, /\r\nx-good: yes\r\n/);
+});
+
+test('socket fallback enforces 100MB limit and returns 502 on connect or malformed response errors', async t => {
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(globalThis, 'fetch', async () => new Response('cf 525', { status: 525 }));
+
+  const bigSock = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 104857601\r\n\r\n']);
+  setSocketConnector(() => bigSock);
+  assert.equal((await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/raw/main/big'))).status, 413);
+  assert.equal(bigSock.closedState, true);
+
+  resetSocketFallback();
+  const badSock = createMockSocket(['NOT-HTTP\r\n\r\n']);
+  setSocketConnector(() => badSock);
+  assert.equal((await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/raw/main/bad'))).status, 502);
+  assert.equal(badSock.closedState, true);
+
+  resetSocketFallback();
+  setSocketConnector(() => { throw new Error('tls failed'); });
+  assert.equal((await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/raw/main/err'))).status, 502);
 });
 

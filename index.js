@@ -1,7 +1,10 @@
 import site from './site.json' with { type: 'json' };
+import { socketFetch } from './socket-fetch.js';
 
 const MAX_REDIRECTS = 3;
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
+const SOCKET_FALLBACK_TTL_MS = 10 * 60 * 1000;
+const MAX_BUFFERED_RETRY_BYTES = 256 * 1024;
 const FORBIDDEN_TEXT = 'Forbidden: Invalid resource target.';
 const XML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
 const sitemapEntries = Object.keys(site.pages).map(path => {
@@ -95,6 +98,7 @@ const RATE_LIMIT = {
 };
 const perIpRequests = new Map();
 const globalRequests = [];
+const socketFallbackHosts = new Map();
 
 export default {
   async fetch(request, env) {
@@ -204,7 +208,7 @@ async function proxy(request, target, redirects = 0) {
   const requestHeaders = new Headers(request.headers);
   for (const header of REQUEST_HEADERS_TO_DROP) requestHeaders.delete(header);
   if (redirects) requestHeaders.delete('authorization');
-  const upstream = await fetch(target.href, { method, headers: requestHeaders, body, redirect: 'manual' });
+  const upstream = await fetchUpstream(target, method, requestHeaders, body);
   const headers = new Headers(upstream.headers);
   if (isTooLarge(headers.get('content-length'))) {
     await upstream.body?.cancel();
@@ -280,8 +284,57 @@ function resetRateLimits() {
   globalRequests.length = 0;
 }
 
+function shouldUseSocketFallback(hostname, now = Date.now()) {
+  const expiresAt = socketFallbackHosts.get(hostname);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= now) {
+    socketFallbackHosts.delete(hostname);
+    return false;
+  }
+  return true;
+}
+
+function rememberSocketFallback(hostname, now = Date.now()) {
+  for (const [host, expiresAt] of socketFallbackHosts) {
+    if (expiresAt <= now) socketFallbackHosts.delete(host);
+  }
+  socketFallbackHosts.set(hostname, now + SOCKET_FALLBACK_TTL_MS);
+}
+
+function resetSocketFallback() {
+  socketFallbackHosts.clear();
+}
+
+async function fetchUpstream(target, method, requestHeaders, body) {
+  if (shouldUseSocketFallback(target.hostname)) {
+    return socketFetch(target, { method, headers: requestHeaders, body });
+  }
+
+  const contentLength = requestHeaders.get('content-length');
+  const canBufferBody = body != null
+    && !['GET', 'HEAD'].includes(method)
+    && /^\d+$/.test(contentLength ?? '')
+    && Number(contentLength) <= MAX_BUFFERED_RETRY_BYTES;
+  const requestBody = canBufferBody
+    ? new Uint8Array(await new Response(body).arrayBuffer())
+    : body;
+
+  const upstream = await fetch(target.href, { method, headers: requestHeaders, body: requestBody, redirect: 'manual' });
+  if (upstream.status !== 525) return upstream;
+
+  if (body != null && requestBody === body) {
+    rememberSocketFallback(target.hostname);
+    return upstream;
+  }
+
+  await upstream.body?.cancel();
+  const fallback = await socketFetch(target, { method, headers: requestHeaders, body: requestBody });
+  rememberSocketFallback(target.hostname);
+  return fallback;
+}
+
 function isTooLarge(contentLength) {
   return /^\d+$/.test(contentLength ?? '') && Number(contentLength) > MAX_FILE_SIZE;
 }
 
-export { isAllowed, parseTarget, allowRateLimit, resetRateLimits, isTooLarge };
+export { isAllowed, parseTarget, allowRateLimit, resetRateLimits, resetSocketFallback, isTooLarge };
