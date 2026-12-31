@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "npm@12.2.3",
   "engines": {
-    "node": ">=26.13.1"
+    "node": ">=26.15.1"
   },
   "scripts": {
     "check": "wrangler deploy --dry-run",
@@ -13,10 +13,10 @@
     "test": "node --test"
   },
   "devDependencies": {
-    "wrangler": "4.173.1"
+    "wrangler": "4.177.0"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261208.1": true
+    "workerd@1.20261217.1": true
   }
 }

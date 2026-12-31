@@ -14,26 +14,28 @@ from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse,
 from starlette.background import BackgroundTask
 
 MAX_REDIRECTS = 3
+MAX_FILE_SIZE = 100 * 1024 * 1024
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
-HEALTH_TEXT = "GitHub Proxy is running."
 FORBIDDEN_TEXT = "Forbidden: Invalid resource target."
 PUBLIC_DIR = Path(__file__).resolve().parent.parent / "public"
 SITE = json.loads((PUBLIC_DIR.parent / "site.json").read_text(encoding="utf-8"))
 SITE_ORIGIN = SITE["origin"]
-PUBLIC_PAGES = {unquote(path): filename for path, filename in SITE["pages"].items()}
-ROBOTS_TEXT = f"User-agent: *\nAllow: /\n\nSitemap: {SITE_ORIGIN}/sitemap.xml\n"
+PUBLIC_FILES = {
+    **{unquote(path): filename for path, filename in SITE["pages"].items()},
+    "/index.html": "index.html",
+    "/github.svg": "github.svg",
+}
 SITEMAP_XML = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
     '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
     + "".join(f"  <url><loc>{escape(SITE_ORIGIN + path)}</loc></url>\n" for path in SITE["pages"])
     + "</urlset>\n"
 )
-
-IP_WINDOW_SECONDS = 60
-IP_MAX_REQUESTS = 10
-GLOBAL_WINDOW_SECONDS = 1
-GLOBAL_MAX_REQUESTS = 5
-MAX_FILE_SIZE = 100 * 1024 * 1024
+STATIC_RESPONSES = {
+    "/healthz": ("GitHub Proxy is running.", "text/plain"),
+    "/robots.txt": (f"User-agent: *\nAllow: /\n\nSitemap: {SITE_ORIGIN}/sitemap.xml\n", "text/plain"),
+    "/sitemap.xml": (SITEMAP_XML, "application/xml"),
+}
 
 OWNER_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 BLOB_PATH = re.compile(rf"^(/{OWNER_REPO}/)blob/")
@@ -50,28 +52,12 @@ REDIRECT_HOSTS = {
     "github-releases.githubusercontent.com",
 }
 REQUEST_HEADERS_TO_DROP = {
-    "cf-connecting-ip",
-    "cf-ipcountry",
-    "connection",
-    "cookie",
-    "forwarded",
-    "host",
-    "origin",
-    "proxy-authorization",
-    "referer",
-    "transfer-encoding",
-    "true-client-ip",
-    "upgrade",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "x-real-ip",
+    "cf-connecting-ip", "cf-ipcountry", "connection", "cookie", "forwarded", "host",
+    "origin", "proxy-authorization", "referer", "transfer-encoding", "true-client-ip",
+    "upgrade", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
 }
 RESPONSE_HEADERS_TO_DROP = {
-    "clear-site-data",
-    "content-security-policy-report-only",
-    "set-cookie",
-    "transfer-encoding",
+    "clear-site-data", "content-security-policy-report-only", "set-cookie", "transfer-encoding",
 }
 
 
@@ -107,16 +93,16 @@ def client_ip(request: Request) -> str:
 
 def allow_request(ip: str, now: float | None = None) -> bool:
     now = time.monotonic() if now is None else now
-    _prune(_global_requests, GLOBAL_WINDOW_SECONDS, now)
-    if len(_global_requests) >= GLOBAL_MAX_REQUESTS:
+    _prune(_global_requests, 1, now)
+    if len(_global_requests) >= 5:
         return False
 
     for key, bucket in list(_per_ip_requests.items()):
-        _prune(bucket, IP_WINDOW_SECONDS, now)
+        _prune(bucket, 60, now)
         if not bucket:
             del _per_ip_requests[key]
     bucket = _per_ip_requests.setdefault(ip, deque())
-    if len(bucket) >= IP_MAX_REQUESTS:
+    if len(bucket) >= 10:
         return False
     _global_requests.append(now)
     bucket.append(now)
@@ -129,48 +115,24 @@ def reset_rate_limits() -> None:
 
 
 def is_too_large(content_length: str | None) -> bool:
-    return bool(content_length and re.fullmatch(r"[0-9]+", content_length) and float(content_length) > MAX_FILE_SIZE)
-
-
-@app.api_route("/", methods=["GET", "HEAD"])
-async def index(request: Request, q: str | None = None):
-    target = (q or "").strip()
-    if target:
-        return RedirectResponse(f"{str(request.base_url).rstrip('/')}/{target.lstrip('/')}", 301)
-    return FileResponse(PUBLIC_DIR / PUBLIC_PAGES["/"])
-
-
-@app.api_route("/healthz", methods=["GET", "HEAD"])
-async def health(request: Request):
-    return PlainTextResponse("" if request.method == "HEAD" else HEALTH_TEXT)
-
-
-@app.api_route("/sitemap.xml", methods=["GET", "HEAD"])
-async def sitemap():
-    return Response(SITEMAP_XML, media_type="application/xml")
-
-
-@app.api_route("/robots.txt", methods=["GET", "HEAD"])
-async def robots():
-    return PlainTextResponse(ROBOTS_TEXT)
-
-
-@app.api_route("/index.html", methods=["GET", "HEAD"])
-async def homepage():
-    return FileResponse(PUBLIC_DIR / "index.html")
-
-
-@app.api_route("/github.svg", methods=["GET", "HEAD"])
-async def icon():
-    return FileResponse(PUBLIC_DIR / "github.svg")
+    return bool(content_length and content_length.isascii() and content_length.isdigit() and int(content_length) > MAX_FILE_SIZE)
 
 
 @app.api_route("/{raw_target:path}", methods=METHODS)
 async def handler(request: Request, raw_target: str):
+    path = f"/{raw_target}"
     if request.method in {"GET", "HEAD"}:
-        page = PUBLIC_PAGES.get(f"/{raw_target}")
-        if page:
-            return FileResponse(PUBLIC_DIR / page)
+        if path == "/":
+            target = request.query_params.get("q", "").strip()
+            if target:
+                return RedirectResponse(f"{str(request.base_url).rstrip('/')}/{target.lstrip('/')}", 301)
+        static = STATIC_RESPONSES.get(path)
+        if static:
+            body, media_type = static
+            return Response("" if request.method == "HEAD" else body, media_type=media_type)
+        filename = PUBLIC_FILES.get(path)
+        if filename:
+            return FileResponse(PUBLIC_DIR / filename)
 
     if not allow_request(client_ip(request)):
         return PlainTextResponse("Too Many Requests", 429, headers={"retry-after": "1"})
@@ -188,10 +150,7 @@ async def handler(request: Request, raw_target: str):
     if not target_url or not is_allowed(target_url):
         return PlainTextResponse(FORBIDDEN_TEXT, 403)
     if target_url.host == "github.com":
-        path = target_url.path
-        download_path = BLOB_PATH.sub(r"\1raw/", path)
-        if download_path != path:
-            target_url = target_url.copy_with(path=download_path)
+        target_url = target_url.copy_with(path=BLOB_PATH.sub(r"\1raw/", target_url.path))
 
     try:
         return await proxy(request, target_url)
@@ -203,39 +162,28 @@ def parse_target(raw_target: str, query: str = "") -> httpx.URL | None:
     target = raw_target.strip()
     if not target or (re.match(r"^[a-z][a-z\d+.-]*:", target, re.I) and not re.match(r"^https?:", target, re.I)):
         return None
-
     target = re.sub(r"^https?:/*", "https://", target, count=1, flags=re.I)
     if not target.startswith("https://"):
         target = f"https://{target}"
     if query and "?" not in target:
         target = f"{target}?{query}"
-
     try:
         return httpx.URL(target)
     except httpx.InvalidURL:
         return None
 
 
-def _host_matches(host: str, pattern: str) -> bool:
-    if pattern.startswith("*."):
-        return host.endswith(pattern[1:])
-    return host == pattern
-
-
 def is_allowed(url: httpx.URL) -> bool:
     return url.scheme == "https" and url.port in {None, 443} and any(
-        any(_host_matches(url.host, pattern) for pattern in hosts) and path.match(url.path)
+        any(url.host.endswith(p[1:]) if p.startswith("*.") else url.host == p for p in hosts)
+        and path.match(url.path)
         for hosts, path in HOST_PATTERNS
     )
 
 
 async def proxy(request: Request, target: httpx.URL, redirects: int = 0) -> Response:
     client = request.app.state.client
-    request_headers = {
-        key: value
-        for key, value in request.headers.items()
-        if key.lower() not in REQUEST_HEADERS_TO_DROP
-    }
+    request_headers = {k: v for k, v in request.headers.items() if k.lower() not in REQUEST_HEADERS_TO_DROP}
     if redirects:
         request_headers.pop("authorization", None)
     content = request.stream() if request.method not in {"GET", "HEAD"} else None
@@ -264,10 +212,7 @@ async def proxy(request: Request, target: httpx.URL, redirects: int = 0) -> Resp
 
     for header in RESPONSE_HEADERS_TO_DROP:
         headers.pop(header, None)
-    headers.update({
-        "access-control-allow-origin": "*",
-        "access-control-expose-headers": "*",
-    })
+    headers.update({"access-control-allow-origin": "*", "access-control-expose-headers": "*"})
     if request.method == "HEAD":
         await response.aclose()
         return Response(status_code=response.status_code, headers=headers)

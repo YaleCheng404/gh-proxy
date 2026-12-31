@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import assert from 'node:assert/strict';
 import test, { beforeEach } from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -46,17 +47,6 @@ function splitBytes(text, size = 1) {
   const out = [];
   for (let i = 0; i < bytes.byteLength; i += size) {
     out.push(bytes.slice(i, i + size));
-  }
-  return out;
-}
-
-function concatBytes(parts) {
-  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.byteLength;
   }
   return out;
 }
@@ -178,7 +168,7 @@ test('rejects unsupported targets before fetching', async t => {
   for (const path of [
     '/https://example.com/file',
     '/https://github.com:invalid-port/user/repo/archive/main.zip',
-    '/perl-pe-para',
+    '/invalid-path',
     '/https://proxy.test/https://api.github.com/user',
     '/https:/proxy.test/https://api.github.com/user',
   ]) {
@@ -375,7 +365,7 @@ test('accepts the size boundary and ignores malformed lengths', () => {
 });
 
 test('falls back to cloudflare:sockets on 525 and follows redirect via native fetch', async t => {
-  const releaseUrl = 'https://github.com/YaleCheng404/AutoSplatoon/releases/download/v2.0.0/SHA256SUMS.txt';
+  const releaseUrl = 'https://github.com/user/repo/releases/download/v1.0.0/SHA256SUMS.txt';
   const assetUrl = 'https://release-assets.githubusercontent.com/asset/SHA256SUMS.txt';
   let socketRef;
   const sockets = [];
@@ -402,8 +392,8 @@ test('falls back to cloudflare:sockets on 525 and follows redirect via native fe
   assert.deepEqual(fetchMock.mock.calls.map(call => call.arguments[0]), [releaseUrl, assetUrl]);
   assert.equal(sockets.length, 1);
   assert.equal(socketRef.closedState, true);
-  const sent = decoder.decode(concatBytes(socketRef.written));
-  assert.match(sent, /^GET \/YaleCheng404\/AutoSplatoon\/releases\/download\/v2\.0\.0\/SHA256SUMS\.txt HTTP\/1\.1\r\n/);
+  const sent = decoder.decode(Buffer.concat(socketRef.written));
+  assert.match(sent, /^GET \/user\/repo\/releases\/download\/v1\.0\.0\/SHA256SUMS\.txt HTTP\/1\.1\r\n/);
   assert.match(sent, /\r\nHost: github\.com\r\n/);
   assert.match(sent, /\r\nConnection: close\r\n/);
   assert.match(sent, /\r\nAccept-Encoding: identity\r\n/);
@@ -447,7 +437,7 @@ test('caches 525 hosts so subsequent GET and streaming POST bypass fetch', async
   assert.equal(sockets.length, 3);
   assert.ok(sockets.every(s => s.closedState));
 
-  const postRaw = decoder.decode(concatBytes(sockets[2].written));
+  const postRaw = decoder.decode(Buffer.concat(sockets[2].written));
   assert.match(postRaw, /\r\nTransfer-Encoding: chunked\r\n/);
   assert.ok(postRaw.endsWith('\r\n\r\n7\r\ngit-pkt\r\n0\r\n\r\n'));
 });
@@ -468,7 +458,7 @@ test('replays small POST bodies with Content-Length on 525', async t => {
   }));
   assert.equal(response.status, 200);
   assert.equal(await response.text(), 'pack');
-  const sent = decoder.decode(concatBytes(socketRef.written));
+  const sent = decoder.decode(Buffer.concat(socketRef.written));
   assert.match(sent, /\r\nContent-Length: 9\r\n/);
   assert.ok(sent.endsWith('\r\n\r\nhello-git'));
   assert.equal(socketRef.closedState, true);
@@ -587,7 +577,7 @@ test('socketFetch preserves multi-value headers, drops CRLF headers, and proxy s
   await socketFetch(new URL('https://github.com/safe'), {
     headers: [['x-bad', 'line1\r\nX-Injected: yes'], ['x-good', 'yes']],
   }, () => injectSock);
-  const sent = decoder.decode(concatBytes(injectSock.written));
+  const sent = decoder.decode(Buffer.concat(injectSock.written));
   assert.equal(sent.includes('X-Injected'), false);
   assert.match(sent, /\r\nx-good: yes\r\n/);
 });

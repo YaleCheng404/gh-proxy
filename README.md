@@ -1,6 +1,6 @@
 # gh-proxy
 
-GitHub 资源代理，支持 Cloudflare Workers 和 FastAPI/Docker 部署。在首页粘贴资源链接，或在原链接前加上代理地址。
+GitHub 资源代理，支持 Cloudflare Workers 和 FastAPI/Docker 部署。在首页粘贴链接，或在原链接前加上代理地址。
 
 ```text
 https://proxy.example.com/https://github.com/user/repo/archive/main.zip
@@ -25,28 +25,21 @@ git clone https://proxy.example.com/https://github.com/user/repo.git
 
 ## Cloudflare Workers
 
-使用 Node.js 26 LTS 和 npm 12。具体版本见 `.node-version` 和 `package.json`。
+使用 Node.js 26 LTS 和 npm 12（版本见 `.node-version` 和 `package.json`）。
 
 ```bash
 npm ci
 npm run dev
 ```
 
-通过 `npm run deploy` 部署。
-
-Workers 首页的 `Link` 响应头指向 `/.well-known/api-catalog`、`/openapi.json`、`/api-docs.md` 和 `/auth.md`。
+通过 `npm run deploy` 部署。首页 `Link` 响应头指向 `/.well-known/api-catalog`、`/openapi.json`、`/api-docs.md` 和 `/auth.md`。
 
 ## Python / Docker
 
-在仓库根目录用 Python 3.15 创建虚拟环境。
+使用 Python 3.15 创建并激活虚拟环境（Windows PowerShell：`.venv\Scripts\Activate.ps1`；Linux/macOS：`source .venv/bin/activate`）。
 
 ```bash
 python -m venv .venv
-```
-
-Windows PowerShell 使用 `.venv\Scripts\Activate.ps1` 激活环境，Linux/macOS 使用 `source .venv/bin/activate`。
-
-```bash
 python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```

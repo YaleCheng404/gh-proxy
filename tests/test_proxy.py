@@ -156,7 +156,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         for path in (
             '/https://example.com/file',
             '/https://github.com:8443/user/repo/archive/main.zip',
-            '/perl-pe-para',
+            '/invalid-path',
             '/http://testserver/https://api.github.com/user',
             '/http:/testserver/https://api.github.com/user',
         ):
@@ -235,7 +235,6 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(stream.closed for stream in self.streams))
 
     async def test_upstream_failure_returns_502(self):
-
         def fail(request):
             raise httpx.ReadTimeout('timeout', request=request)
         self.respond = fail
