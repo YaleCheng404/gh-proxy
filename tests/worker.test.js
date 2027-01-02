@@ -558,7 +558,7 @@ test('socketFetch skips 100 Continue and closes immediately for HEAD and 204', a
   assert.equal(noContentSock.closedState, true);
 });
 
-test('socketFetch preserves multi-value headers, drops CRLF headers, and proxy strips Set-Cookie', async t => {
+test('socketFetch preserves multi-value headers, skips accept-encoding, and boundary rejects CRLF headers', async t => {
   const sock = createMockSocket([
     'HTTP/1.1 200 OK\r\nVary: Accept\r\nVary: User-Agent\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 2\r\n\r\nok',
   ]);
@@ -573,12 +573,14 @@ test('socketFetch preserves multi-value headers, drops CRLF headers, and proxy s
   assert.equal(response.headers.has('set-cookie'), false);
   assert.equal(await response.text(), 'ok');
 
-  const injectSock = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n']);
+  assert.throws(() => new Headers([['x-bad', 'line1\r\nX-Injected: yes']]), TypeError);
+
+  const forwardSock = createMockSocket(['HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n']);
   await socketFetch(new URL('https://github.com/safe'), {
-    headers: [['x-bad', 'line1\r\nX-Injected: yes'], ['x-good', 'yes']],
-  }, () => injectSock);
-  const sent = decoder.decode(Buffer.concat(injectSock.written));
-  assert.equal(sent.includes('X-Injected'), false);
+    headers: new Headers([['accept-encoding', 'gzip'], ['x-good', 'yes']]),
+  }, () => forwardSock);
+  const sent = decoder.decode(Buffer.concat(forwardSock.written));
+  assert.doesNotMatch(sent, /\r\naccept-encoding: gzip\r\n/i);
   assert.match(sent, /\r\nx-good: yes\r\n/);
 });
 

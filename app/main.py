@@ -15,6 +15,8 @@ from starlette.background import BackgroundTask
 
 MAX_REDIRECTS = 3
 MAX_FILE_SIZE = 100 * 1024 * 1024
+RATE_LIMIT_WINDOW = 60.0
+RATE_LIMIT_SWEEP_SIZE = 64
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 FORBIDDEN_TEXT = "Forbidden: Invalid resource target."
 PUBLIC_DIR = Path(__file__).resolve().parent.parent / "public"
@@ -39,12 +41,10 @@ STATIC_RESPONSES = {
 
 OWNER_REPO = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 BLOB_PATH = re.compile(rf"^(/{OWNER_REPO}/)blob/")
-HOST_PATTERNS = [
-    (("github.com",), re.compile(rf"^/{OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)", re.I)),
-    (("raw.githubusercontent.com", "raw.github.com"), re.compile(rf"^/{OWNER_REPO}/.+", re.I)),
-    (("gist.githubusercontent.com", "gist.github.com"), re.compile(r"^/[A-Za-z0-9_.-]+/.+", re.I)),
-    (("api.github.com", "git.io", "gitlab.com", "gitlab.net", "*.github.io", "*.gitlab.io"), re.compile(r"^/.+")),
-]
+GITHUB_PATH = re.compile(rf"^/{OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)", re.I)
+RAW_PATH = re.compile(rf"^/{OWNER_REPO}/.+", re.I)
+GIST_PATH = re.compile(r"^/[A-Za-z0-9_.-]+/.+", re.I)
+PASSTHROUGH_HOSTS = {"api.github.com", "git.io", "gitlab.com", "gitlab.net"}
 REDIRECT_HOSTS = {
     "codeload.github.com",
     "objects.githubusercontent.com",
@@ -52,9 +52,10 @@ REDIRECT_HOSTS = {
     "github-releases.githubusercontent.com",
 }
 REQUEST_HEADERS_TO_DROP = {
-    "cf-connecting-ip", "cf-ipcountry", "connection", "cookie", "forwarded", "host",
-    "origin", "proxy-authorization", "referer", "transfer-encoding", "true-client-ip",
-    "upgrade", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
+    "cf-connecting-ip", "cf-ipcountry", "connection", "cookie", "expect", "forwarded", "host",
+    "keep-alive", "origin", "proxy-authorization", "proxy-connection", "referer", "te", "trailer",
+    "transfer-encoding", "true-client-ip", "upgrade", "x-forwarded-for", "x-forwarded-host",
+    "x-forwarded-proto", "x-real-ip",
 }
 RESPONSE_HEADERS_TO_DROP = {
     "clear-site-data", "content-security-policy-report-only", "set-cookie", "transfer-encoding",
@@ -77,6 +78,7 @@ app = FastAPI(lifespan=lifespan)
 
 _per_ip_requests: dict[str, deque[float]] = {}
 _global_requests: deque[float] = deque()
+_last_sweep = 0.0
 
 
 def _prune(timestamps: deque[float], window: float, now: float) -> None:
@@ -92,26 +94,38 @@ def client_ip(request: Request) -> str:
 
 
 def allow_request(ip: str, now: float | None = None) -> bool:
+    global _last_sweep
     now = time.monotonic() if now is None else now
     _prune(_global_requests, 1, now)
     if len(_global_requests) >= 5:
         return False
 
-    for key, bucket in list(_per_ip_requests.items()):
-        _prune(bucket, 60, now)
-        if not bucket:
-            del _per_ip_requests[key]
-    bucket = _per_ip_requests.setdefault(ip, deque())
-    if len(bucket) >= 10:
-        return False
+    bucket = _per_ip_requests.get(ip)
+    if bucket is not None:
+        _prune(bucket, RATE_LIMIT_WINDOW, now)
+        if len(bucket) >= 10:
+            return False
+
+    if len(_per_ip_requests) > RATE_LIMIT_SWEEP_SIZE and now - _last_sweep >= RATE_LIMIT_WINDOW:
+        _last_sweep = now
+        for key, entry in list(_per_ip_requests.items()):
+            _prune(entry, RATE_LIMIT_WINDOW, now)
+            if not entry:
+                del _per_ip_requests[key]
+
     _global_requests.append(now)
-    bucket.append(now)
+    if bucket is not None:
+        bucket.append(now)
+    else:
+        _per_ip_requests[ip] = deque((now,))
     return True
 
 
 def reset_rate_limits() -> None:
+    global _last_sweep
     _per_ip_requests.clear()
     _global_requests.clear()
+    _last_sweep = 0.0
 
 
 def is_too_large(content_length: str | None) -> bool:
@@ -149,11 +163,12 @@ async def handler(request: Request, raw_target: str):
     target_url = parse_target(raw_target, request.url.query)
     if not target_url or not is_allowed(target_url):
         return PlainTextResponse(FORBIDDEN_TEXT, 403)
-    if target_url.host == "github.com":
+    if target_url.host == "github.com" and "/blob/" in target_url.path:
         target_url = target_url.copy_with(path=BLOB_PATH.sub(r"\1raw/", target_url.path))
 
+    request_headers = {k: v for k, v in request.headers.items() if k.lower() not in REQUEST_HEADERS_TO_DROP}
     try:
-        return await proxy(request, target_url)
+        return await proxy(request, target_url, request_headers)
     except httpx.RequestError:
         return PlainTextResponse("Bad Gateway: Target server error or timeout.", 502)
 
@@ -174,51 +189,59 @@ def parse_target(raw_target: str, query: str = "") -> httpx.URL | None:
 
 
 def is_allowed(url: httpx.URL) -> bool:
-    return url.scheme == "https" and url.port in {None, 443} and any(
-        any(url.host.endswith(p[1:]) if p.startswith("*.") else url.host == p for p in hosts)
-        and path.match(url.path)
-        for hosts, path in HOST_PATTERNS
-    )
+    if url.port not in {None, 443}:
+        return False
+    host = url.host
+    if host == "github.com":
+        return bool(GITHUB_PATH.match(url.path))
+    if host in {"raw.githubusercontent.com", "raw.github.com"}:
+        return bool(RAW_PATH.match(url.path))
+    if host in {"gist.githubusercontent.com", "gist.github.com"}:
+        return bool(GIST_PATH.match(url.path))
+    return (host in PASSTHROUGH_HOSTS or host.endswith((".github.io", ".gitlab.io"))) and len(url.path) > 1
 
 
-async def proxy(request: Request, target: httpx.URL, redirects: int = 0) -> Response:
+async def proxy(request: Request, target: httpx.URL, request_headers: dict[str, str]) -> Response:
     client = request.app.state.client
-    request_headers = {k: v for k, v in request.headers.items() if k.lower() not in REQUEST_HEADERS_TO_DROP}
-    if redirects:
-        request_headers.pop("authorization", None)
-    content = request.stream() if request.method not in {"GET", "HEAD"} else None
-    upstream = client.build_request(request.method, target, headers=request_headers, content=content)
-    response = await client.send(upstream, stream=True)
-    if is_too_large(response.headers.get("content-length")):
-        await response.aclose()
-        return PlainTextResponse("Request Entity Too Large", 413)
+    is_head = request.method == "HEAD"
+    can_follow = is_head or request.method == "GET"
+    content = None if can_follow else request.stream()
 
-    headers = dict(response.headers)
-    location = headers.get("location")
-    redirect = parse_target(urljoin(str(target), location)) if location else None
-    if redirect:
-        if is_allowed(redirect):
-            headers["location"] = f"/{redirect}"
-        elif (
-            redirects < MAX_REDIRECTS
-            and request.method in {"GET", "HEAD"}
-            and redirect.port in {None, 443}
-            and redirect.host in REDIRECT_HOSTS
-        ):
+    for redirects in range(MAX_REDIRECTS + 1):
+        upstream = client.build_request(request.method, target, headers=request_headers, content=content)
+        response = await client.send(upstream, stream=True)
+        if is_too_large(response.headers.get("content-length")):
             await response.aclose()
-            return await proxy(request, redirect, redirects + 1)
-        else:
-            headers["location"] = str(redirect)
+            return PlainTextResponse("Request Entity Too Large", 413)
 
-    for header in RESPONSE_HEADERS_TO_DROP:
-        headers.pop(header, None)
-    headers.update({"access-control-allow-origin": "*", "access-control-expose-headers": "*"})
-    if request.method == "HEAD":
-        await response.aclose()
-        return Response(status_code=response.status_code, headers=headers)
-    return StreamingResponse(
-        response.aiter_raw(),
-        status_code=response.status_code,
-        headers=headers,
-        background=BackgroundTask(response.aclose),
-    )
+        headers = dict(response.headers)
+        location = headers.get("location")
+        redirect = parse_target(urljoin(str(target), location)) if location else None
+        if redirect:
+            if is_allowed(redirect):
+                headers["location"] = f"/{redirect}"
+            elif (
+                redirects < MAX_REDIRECTS
+                and can_follow
+                and redirect.port in {None, 443}
+                and redirect.host in REDIRECT_HOSTS
+            ):
+                await response.aclose()
+                request_headers.pop("authorization", None)
+                target = redirect
+                continue
+            else:
+                headers["location"] = str(redirect)
+
+        for header in RESPONSE_HEADERS_TO_DROP:
+            headers.pop(header, None)
+        headers.update({"access-control-allow-origin": "*", "access-control-expose-headers": "*"})
+        if is_head:
+            await response.aclose()
+            return Response(status_code=response.status_code, headers=headers)
+        return StreamingResponse(
+            response.aiter_raw(),
+            status_code=response.status_code,
+            headers=headers,
+            background=BackgroundTask(response.aclose),
+        )

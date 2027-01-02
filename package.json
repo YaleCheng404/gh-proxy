@@ -7,6 +7,8 @@
     "node": ">=26.15.1"
   },
   "scripts": {
+    "bench": "node bench/run.mjs",
+    "bench:update": "node bench/run.mjs --update-baseline",
     "check": "wrangler deploy --dry-run",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",

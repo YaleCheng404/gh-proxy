@@ -4,10 +4,6 @@ const HEADER_END = Buffer.from('\r\n\r\n');
 const CRLF = Buffer.from('\r\n');
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_LINE_BYTES = 8 * 1024;
-const DROPPED_HEADERS = new Set([
-  'accept-encoding', 'connection', 'expect', 'host', 'keep-alive',
-  'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
-]);
 
 let customConnector = null;
 let cachedConnect = null;
@@ -100,54 +96,37 @@ function streamFrom(generator, close) {
   });
 }
 
-async function writeRequest(socket, target, method, headers, body) {
-  const requestTarget = `${target.pathname || '/'}${target.search}`;
-  if (!/^[A-Za-z]+$/.test(method) || /[\r\n]/.test(requestTarget) || /[\r\n]/.test(target.host)) {
-    throw new Error('Invalid HTTP request target or method');
-  }
-
-  const entries = headers instanceof Headers
-    ? [...headers]
-    : Array.isArray(headers) ? headers : Object.entries(headers ?? {});
-  const isEmpty = body == null || method === 'GET' || method === 'HEAD';
-  const isStream = !isEmpty && typeof body.getReader === 'function';
-  const rawBytes = !isEmpty && !isStream ? new Uint8Array(await new Response(body).arrayBuffer()) : null;
-
-  let contentLength = null;
-  const headerLines = [];
-  for (const [rawName, rawValue] of entries) {
-    const name = String(rawName);
-    const value = String(rawValue);
-    const lower = name.toLowerCase();
-    if (DROPPED_HEADERS.has(lower) || /[\r\n]/.test(name) || /[\r\n]/.test(value)) continue;
-    if (lower === 'content-length') {
-      if (isStream && /^\d+$/.test(value)) contentLength = value;
-      continue;
-    }
-    headerLines.push(`${name}: ${value}`);
-  }
-
+async function writeRequest(socket, target, method, headers, body, contentLength) {
   const lines = [
-    `${method} ${requestTarget} HTTP/1.1`,
+    `${method} ${target.pathname}${target.search} HTTP/1.1`,
     `Host: ${target.host}`,
     'Connection: close',
     'Accept-Encoding: identity',
-    ...headerLines,
   ];
+  if (headers) {
+    for (const [name, value] of headers) {
+      if (name === 'accept-encoding' || name === 'content-length') continue;
+      lines.push(`${name}: ${value}`);
+    }
+  }
+
+  const isBuffered = body instanceof Uint8Array;
+  const isStream = body !== null && !isBuffered;
   const chunked = isStream && contentLength === null;
-  if (rawBytes) lines.push(`Content-Length: ${rawBytes.byteLength}`);
+  if (isBuffered) lines.push(`Content-Length: ${body.byteLength}`);
   else if (contentLength !== null) lines.push(`Content-Length: ${contentLength}`);
   else if (chunked) lines.push('Transfer-Encoding: chunked');
-  else if (isEmpty && ['POST', 'PUT', 'PATCH'].includes(method)) lines.push('Content-Length: 0');
+  else if (body === null && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
+    lines.push('Content-Length: 0');
+  }
 
   const writer = socket.writable.getWriter();
   try {
     await writer.write(Buffer.from(`${lines.join('\r\n')}\r\n\r\n`));
-    if (rawBytes?.byteLength) {
-      await writer.write(rawBytes);
+    if (isBuffered) {
+      if (body.byteLength) await writer.write(body);
     } else if (isStream) {
-      for await (const value of body) {
-        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      for await (const chunk of body) {
         if (!chunk.byteLength) continue;
         if (chunked) {
           await writer.write(Buffer.from(`${chunk.byteLength.toString(16)}\r\n`));
@@ -184,20 +163,18 @@ async function parseResponseHeaders(reader) {
   }
 }
 
-async function socketFetch(target, { method = 'GET', headers, body = null } = {}, connectFn) {
-  const url = target instanceof URL ? target : new URL(String(target));
-  const upperMethod = method.toUpperCase();
+async function socketFetch(target, { method = 'GET', headers, body = null, contentLength = null } = {}, connectFn) {
   const connect = connectFn ?? customConnector ?? (cachedConnect ??= (await import('cloudflare:sockets')).connect);
   const socket = connect(
-    { hostname: url.hostname, port: Number(url.port) || 443 },
+    { hostname: target.hostname, port: 443 },
     { secureTransport: 'on', allowHalfOpen: false },
   );
   const reader = createReader(socket);
 
   try {
-    await writeRequest(socket, url, upperMethod, headers, body);
+    await writeRequest(socket, target, method, headers, body, contentLength);
     const { status, statusText, headers: responseHeaders } = await parseResponseHeaders(reader);
-    if (upperMethod === 'HEAD' || status === 204 || status === 205 || status === 304) {
+    if (method === 'HEAD' || status === 204 || status === 205 || status === 304) {
       await reader.close();
       return new Response(null, { status, statusText, headers: responseHeaders });
     }
@@ -232,9 +209,9 @@ async function socketFetch(target, { method = 'GET', headers, body = null } = {}
       }, reader.close), { status, statusText, headers: responseHeaders });
     }
 
-    const contentLength = responseHeaders.get('content-length');
-    if (/^\d+$/.test(contentLength ?? '')) {
-      const total = Number(contentLength);
+    const resLength = responseHeaders.get('content-length');
+    if (/^\d+$/.test(resLength ?? '')) {
+      const total = Number(resLength);
       if (total === 0) {
         await reader.close();
         return new Response(null, { status, statusText, headers: responseHeaders });

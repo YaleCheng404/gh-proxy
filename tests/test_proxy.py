@@ -62,6 +62,13 @@ class RateLimitTests(unittest.TestCase):
             self.assertTrue(allow_request(f"10.0.0.{i}", now))
         self.assertFalse(allow_request("10.0.0.9", now))
 
+    def test_lazy_sweep_prunes_expired_ip_buckets(self):
+        base = 10_000_000.0
+        for i in range(70):
+            self.assertTrue(allow_request(f"192.0.2.{i}", base + i))
+        self.assertTrue(allow_request("192.0.2.200", base + 120))
+        self.assertTrue(allow_request("192.0.2.0", base + 121))
+
     def test_is_too_large(self):
         self.assertFalse(is_too_large(str(100 * 1024 * 1024)))
         self.assertTrue(is_too_large(str(100 * 1024 * 1024 + 1)))

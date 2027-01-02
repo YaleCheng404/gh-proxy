@@ -5,6 +5,9 @@ const MAX_REDIRECTS = 3;
 const MAX_FILE_SIZE = 100 * 1024 * 1024;
 const SOCKET_FALLBACK_TTL_MS = 10 * 60 * 1000;
 const MAX_BUFFERED_RETRY_BYTES = 256 * 1024;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_SWEEP_SIZE = 64;
+const FALLBACK_SWEEP_SIZE = 32;
 const FORBIDDEN_TEXT = 'Forbidden: Invalid resource target.';
 const XML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' };
 const SITEMAP_XML = [
@@ -49,12 +52,10 @@ const SITE_RESPONSES = {
 
 const OWNER_REPO = '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+';
 const BLOB_PATH = new RegExp(`^(/${OWNER_REPO}/)blob/`);
-const HOST_PATTERNS = [
-  [['github.com'], new RegExp(`^/${OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)`, 'i')],
-  [['raw.githubusercontent.com', 'raw.github.com'], new RegExp(`^/${OWNER_REPO}/.+`, 'i')],
-  [['gist.githubusercontent.com', 'gist.github.com'], /^\/[A-Za-z0-9_.-]+\/.+/i],
-  [['api.github.com', 'git.io', 'gitlab.com', 'gitlab.net', '*.github.io', '*.gitlab.io'], /^\/.+/],
-];
+const GITHUB_PATH = new RegExp(`^/${OWNER_REPO}/(?:releases|archive|blob|raw|info|git-upload-pack|git-receive-pack|tags)(?:/|$)`, 'i');
+const RAW_PATH = new RegExp(`^/${OWNER_REPO}/.+`, 'i');
+const GIST_PATH = /^\/[A-Za-z0-9_.-]+\/.+/i;
+const PASSTHROUGH_HOSTS = new Set(['api.github.com', 'git.io', 'gitlab.com', 'gitlab.net']);
 const REDIRECT_HOSTS = new Set([
   'codeload.github.com',
   'objects.githubusercontent.com',
@@ -62,9 +63,10 @@ const REDIRECT_HOSTS = new Set([
   'github-releases.githubusercontent.com',
 ]);
 const REQUEST_HEADERS_TO_DROP = [
-  'cf-connecting-ip', 'cf-ipcountry', 'connection', 'cookie', 'forwarded', 'host',
-  'origin', 'proxy-authorization', 'referer', 'transfer-encoding', 'true-client-ip',
-  'upgrade', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip',
+  'cf-connecting-ip', 'cf-ipcountry', 'connection', 'cookie', 'expect', 'forwarded', 'host',
+  'keep-alive', 'origin', 'proxy-authorization', 'proxy-connection', 'referer', 'te', 'trailer',
+  'transfer-encoding', 'true-client-ip', 'upgrade', 'x-forwarded-for', 'x-forwarded-host',
+  'x-forwarded-proto', 'x-real-ip',
 ];
 const RESPONSE_HEADERS_TO_DROP = [
   'clear-site-data', 'content-security-policy-report-only', 'set-cookie', 'transfer-encoding',
@@ -73,6 +75,7 @@ const RESPONSE_HEADERS_TO_DROP = [
 const perIpRequests = new Map();
 const globalRequests = [];
 const socketFallbackHosts = new Map();
+let lastSweepAt = 0;
 
 export default {
   async fetch(request, env) {
@@ -91,13 +94,16 @@ export default {
 async function handle(request, env) {
   const current = new URL(request.url);
   const { origin, pathname } = current;
-  if (request.method === 'GET' || request.method === 'HEAD') {
+  const { method } = request;
+  const isGetOrHead = method === 'GET' || method === 'HEAD';
+
+  if (isGetOrHead) {
     const queryTarget = pathname === '/' ? current.searchParams.get('q')?.trim() : '';
     if (queryTarget) return Response.redirect(`${origin}/${queryTarget.replace(/^\/+/, '')}`, 301);
 
     const siteResponse = SITE_RESPONSES[pathname];
     if (siteResponse) {
-      return text(request.method === 'HEAD' ? null : siteResponse.body, 200, siteResponse.headers);
+      return text(method === 'HEAD' ? null : siteResponse.body, 200, siteResponse.headers);
     }
     const document = DISCOVERY_DOCUMENTS[pathname];
     if (document) {
@@ -122,9 +128,13 @@ async function handle(request, env) {
     || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
     || 'unknown';
   if (!allowRateLimit(ip)) return text('Too Many Requests', 429, { 'retry-after': '1' });
-  if (isTooLarge(request.headers.get('content-length'))) return text('Request Entity Too Large', 413);
 
-  if (request.method === 'OPTIONS' && request.headers.has('access-control-request-headers')) {
+  const contentLength = parseContentLength(request.headers.get('content-length'));
+  if (contentLength !== null && contentLength > MAX_FILE_SIZE) {
+    return text('Request Entity Too Large', 413);
+  }
+
+  if (method === 'OPTIONS' && request.headers.has('access-control-request-headers')) {
     return new Response(null, {
       status: 204,
       headers: {
@@ -138,8 +148,14 @@ async function handle(request, env) {
 
   const target = parseTarget(current.href.slice(origin.length + 1));
   if (!target || !isAllowed(target)) return text(FORBIDDEN_TEXT, 403);
-  if (target.hostname === 'github.com') target.pathname = target.pathname.replace(BLOB_PATH, '$1raw/');
-  return proxy(request, target);
+  if (target.hostname === 'github.com' && target.pathname.includes('/blob/')) {
+    target.pathname = target.pathname.replace(BLOB_PATH, '$1raw/');
+  }
+
+  const requestHeaders = new Headers(request.headers);
+  for (const header of REQUEST_HEADERS_TO_DROP) requestHeaders.delete(header);
+  const body = isGetOrHead ? null : request.body;
+  return proxy(method, requestHeaders, body, contentLength, target);
 }
 
 function parseTarget(rawTarget, base) {
@@ -153,54 +169,61 @@ function parseTarget(rawTarget, base) {
 }
 
 function isAllowed(url) {
-  if (url.protocol !== 'https:' || url.port) return false;
-  return HOST_PATTERNS.some(([hosts, path]) =>
-    hosts.some(h => (h.startsWith('*.') ? url.hostname.endsWith(h.slice(1)) : url.hostname === h))
-    && path.test(url.pathname)
-  );
+  if (url.port) return false;
+  const host = url.hostname;
+  if (host === 'github.com') return GITHUB_PATH.test(url.pathname);
+  if (host === 'raw.githubusercontent.com' || host === 'raw.github.com') return RAW_PATH.test(url.pathname);
+  if (host === 'gist.githubusercontent.com' || host === 'gist.github.com') return GIST_PATH.test(url.pathname);
+  return (PASSTHROUGH_HOSTS.has(host) || host.endsWith('.github.io') || host.endsWith('.gitlab.io'))
+    && url.pathname.length > 1;
 }
 
-async function proxy(request, target, redirects = 0) {
-  const { method, body } = request;
-  const requestHeaders = new Headers(request.headers);
-  for (const header of REQUEST_HEADERS_TO_DROP) requestHeaders.delete(header);
-  if (redirects) requestHeaders.delete('authorization');
+async function proxy(method, requestHeaders, body, contentLength, target) {
+  const isHead = method === 'HEAD';
+  const canFollow = isHead || method === 'GET';
 
-  const upstream = await fetchUpstream(target, method, requestHeaders, body);
-  const headers = new Headers(upstream.headers);
-  if (isTooLarge(headers.get('content-length'))) {
-    await upstream.body?.cancel();
-    return text('Request Entity Too Large', 413);
-  }
-
-  const location = headers.get('location');
-  const redirect = location ? parseTarget(location, target.href) : null;
-  if (redirect) {
-    if (isAllowed(redirect)) {
-      headers.set('location', `/${redirect.href}`);
-    } else if (
-      redirects < MAX_REDIRECTS
-      && (method === 'GET' || method === 'HEAD')
-      && !redirect.port
-      && REDIRECT_HOSTS.has(redirect.hostname)
-    ) {
+  for (let redirects = 0; ; redirects++) {
+    const upstream = await fetchUpstream(target, method, requestHeaders, body, contentLength);
+    const headers = new Headers(upstream.headers);
+    if (isTooLarge(headers.get('content-length'))) {
       await upstream.body?.cancel();
-      return proxy(request, redirect, redirects + 1);
-    } else {
-      headers.set('location', redirect.href);
+      return text('Request Entity Too Large', 413);
     }
+
+    const location = headers.get('location');
+    const redirect = location ? parseTarget(location, target.href) : null;
+    if (redirect) {
+      if (isAllowed(redirect)) {
+        headers.set('location', `/${redirect.href}`);
+      } else if (
+        redirects < MAX_REDIRECTS
+        && canFollow
+        && !redirect.port
+        && REDIRECT_HOSTS.has(redirect.hostname)
+      ) {
+        await upstream.body?.cancel();
+        if (requestHeaders.has('authorization')) {
+          requestHeaders = new Headers(requestHeaders);
+          requestHeaders.delete('authorization');
+        }
+        target = redirect;
+        continue;
+      } else {
+        headers.set('location', redirect.href);
+      }
+    }
+
+    headers.set('access-control-allow-origin', '*');
+    headers.set('access-control-expose-headers', '*');
+    for (const header of RESPONSE_HEADERS_TO_DROP) headers.delete(header);
+
+    if (isHead) await upstream.body?.cancel();
+    return new Response(isHead ? null : upstream.body, {
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers,
+    });
   }
-
-  headers.set('access-control-allow-origin', '*');
-  headers.set('access-control-expose-headers', '*');
-  for (const header of RESPONSE_HEADERS_TO_DROP) headers.delete(header);
-
-  if (method === 'HEAD') await upstream.body?.cancel();
-  return new Response(method === 'HEAD' ? null : upstream.body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers,
-  });
 }
 
 function text(body, status = 200, headers = {}) {
@@ -218,63 +241,77 @@ function allowRateLimit(ip, now = Date.now()) {
   prune(globalRequests, 1000, now);
   if (globalRequests.length >= 5) return false;
 
-  for (const [key, bucket] of perIpRequests) {
-    prune(bucket, 60_000, now);
-    if (!bucket.length) perIpRequests.delete(key);
+  const bucket = perIpRequests.get(ip);
+  if (bucket) {
+    prune(bucket, RATE_LIMIT_WINDOW_MS, now);
+    if (bucket.length >= 10) return false;
   }
-  const bucket = perIpRequests.get(ip) ?? [];
-  if (bucket.length >= 10) return false;
+
+  if (perIpRequests.size > RATE_LIMIT_SWEEP_SIZE && now - lastSweepAt >= RATE_LIMIT_WINDOW_MS) {
+    lastSweepAt = now;
+    for (const [key, entry] of perIpRequests) {
+      prune(entry, RATE_LIMIT_WINDOW_MS, now);
+      if (!entry.length) perIpRequests.delete(key);
+    }
+  }
 
   globalRequests.push(now);
-  bucket.push(now);
-  perIpRequests.set(ip, bucket);
+  if (bucket) {
+    bucket.push(now);
+  } else {
+    perIpRequests.set(ip, [now]);
+  }
   return true;
 }
 
 function resetRateLimits() {
   perIpRequests.clear();
   globalRequests.length = 0;
+  lastSweepAt = 0;
 }
 
 function resetSocketFallback() {
   socketFallbackHosts.clear();
 }
 
-async function fetchUpstream(target, method, requestHeaders, body) {
+async function fetchUpstream(target, method, requestHeaders, body, contentLength) {
   const now = Date.now();
   const expiresAt = socketFallbackHosts.get(target.hostname);
-  if (expiresAt > now) return socketFetch(target, { method, headers: requestHeaders, body });
+  if (expiresAt > now) {
+    return socketFetch(target, { method, headers: requestHeaders, body, contentLength });
+  }
   if (expiresAt !== undefined) socketFallbackHosts.delete(target.hostname);
 
-  const contentLength = requestHeaders.get('content-length');
-  const canBufferBody = body != null
-    && method !== 'GET'
-    && method !== 'HEAD'
-    && /^\d+$/.test(contentLength ?? '')
-    && Number(contentLength) <= MAX_BUFFERED_RETRY_BYTES;
-  const requestBody = canBufferBody
+  const requestBody = body !== null && contentLength !== null && contentLength <= MAX_BUFFERED_RETRY_BYTES
     ? new Uint8Array(await new Response(body).arrayBuffer())
     : body;
 
   const upstream = await fetch(target.href, { method, headers: requestHeaders, body: requestBody, redirect: 'manual' });
   if (upstream.status !== 525) return upstream;
 
-  for (const [host, exp] of socketFallbackHosts) {
-    if (exp <= now) socketFallbackHosts.delete(host);
+  if (socketFallbackHosts.size > FALLBACK_SWEEP_SIZE) {
+    for (const [host, exp] of socketFallbackHosts) {
+      if (exp <= now) socketFallbackHosts.delete(host);
+    }
   }
-  if (body != null && requestBody === body) {
+  if (body !== null && requestBody === body) {
     socketFallbackHosts.set(target.hostname, now + SOCKET_FALLBACK_TTL_MS);
     return upstream;
   }
 
   await upstream.body?.cancel();
-  const fallback = await socketFetch(target, { method, headers: requestHeaders, body: requestBody });
+  const fallback = await socketFetch(target, { method, headers: requestHeaders, body: requestBody, contentLength });
   socketFallbackHosts.set(target.hostname, now + SOCKET_FALLBACK_TTL_MS);
   return fallback;
 }
 
+function parseContentLength(value) {
+  return /^\d+$/.test(value ?? '') ? Number(value) : null;
+}
+
 function isTooLarge(contentLength) {
-  return /^\d+$/.test(contentLength ?? '') && Number(contentLength) > MAX_FILE_SIZE;
+  const size = parseContentLength(contentLength);
+  return size !== null && size > MAX_FILE_SIZE;
 }
 
 export { isAllowed, parseTarget, allowRateLimit, resetRateLimits, resetSocketFallback, isTooLarge };
