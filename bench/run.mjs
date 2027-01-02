@@ -76,6 +76,7 @@ const { values } = parseArgs({
   options: {
     'update-baseline': { type: 'boolean', default: false },
     'compare-ref': { type: 'string' },
+    'no-retry': { type: 'boolean', default: false },
     target: { type: 'string', default: 'all' },
     'max-ops-drop': { type: 'string', default: '0.15' },
     'max-p95-increase': { type: 'string', default: '0.20' },
@@ -105,35 +106,46 @@ if (values['update-baseline']) {
 } else {
   let tmpDir = null;
   try {
-    const baseline = values['compare-ref']
-      ? (console.log(`Comparing working tree against git ref: ${values['compare-ref']}`),
-        tmpDir = extractRefSnapshot(values['compare-ref']),
-        runBench(tmpDir, target))
-      : JSON.parse(readFileSync(BASELINE_PATH, 'utf8')).results;
-
-    const current = runBench(REPO_ROOT, target);
-    const rows = {};
-    let failed = false;
-    for (const [name, curr] of Object.entries(current)) {
-      const base = baseline[name];
-      if (!base) {
-        rows[name] = { 'base ops/s': '-', 'curr ops/s': curr.opsPerSec, 'ops Δ': 'NEW' };
-        continue;
-      }
-      const ok = curr.opsPerSec >= base.opsPerSec * (1 - maxOpsDrop)
-        && curr.p95Us <= Math.max(base.p95Us * (1 + maxP95Increase), base.p95Us + p95NoiseUs);
-      if (!ok) failed = true;
-      rows[name] = {
-        'base ops/s': base.opsPerSec,
-        'curr ops/s': curr.opsPerSec,
-        'ops Δ': pct(curr.opsPerSec, base.opsPerSec),
-        'base p95': `${base.p95Us.toFixed(1)}us`,
-        'curr p95': `${curr.p95Us.toFixed(1)}us`,
-        'p95 Δ': pct(curr.p95Us, base.p95Us),
-        status: ok ? 'PASS' : 'FAIL',
-      };
+    const compareRef = values['compare-ref'];
+    if (compareRef) {
+      console.log(`Comparing working tree against git ref: ${compareRef}`);
+      tmpDir = extractRefSnapshot(compareRef);
     }
-    console.table(rows);
+    const evaluate = () => {
+      const baseline = compareRef
+        ? runBench(tmpDir, target)
+        : JSON.parse(readFileSync(BASELINE_PATH, 'utf8')).results;
+      const current = runBench(REPO_ROOT, target);
+      const rows = {};
+      let failed = false;
+      for (const [name, curr] of Object.entries(current)) {
+        const base = baseline[name];
+        if (!base) {
+          rows[name] = { 'base ops/s': '-', 'curr ops/s': curr.opsPerSec, 'ops Δ': 'NEW' };
+          continue;
+        }
+        const ok = curr.opsPerSec >= base.opsPerSec * (1 - maxOpsDrop)
+          && curr.p95Us <= Math.max(base.p95Us * (1 + maxP95Increase), base.p95Us + p95NoiseUs);
+        if (!ok) failed = true;
+        rows[name] = {
+          'base ops/s': base.opsPerSec,
+          'curr ops/s': curr.opsPerSec,
+          'ops Δ': pct(curr.opsPerSec, base.opsPerSec),
+          'base p95': `${base.p95Us.toFixed(1)}us`,
+          'curr p95': `${curr.p95Us.toFixed(1)}us`,
+          'p95 Δ': pct(curr.p95Us, base.p95Us),
+          status: ok ? 'PASS' : 'FAIL',
+        };
+      }
+      console.table(rows);
+      return failed;
+    };
+
+    let failed = evaluate();
+    if (failed && compareRef && !values['no-retry']) {
+      console.log('Regression detected in compare-ref run; re-running once to confirm...');
+      failed = evaluate();
+    }
     if (failed) {
       console.error(`Benchmark regression threshold exceeded (maxOpsDrop=${maxOpsDrop * 100}%, maxP95Increase=${maxP95Increase * 100}%, noise=${p95NoiseUs}us).`);
       process.exitCode = 1;

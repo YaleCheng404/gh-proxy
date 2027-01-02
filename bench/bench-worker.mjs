@@ -123,7 +123,7 @@ try {
 
   globalThis.fetch = async () => { throw new Error('should not fetch'); };
   resetRateLimits();
-  const jsProxyReject403 = await benchAsync(4000, 500, async i => {
+  const jsProxyReject403 = await benchAsync(6000, 600, async i => {
     const res = await worker.fetch(new Request('https://proxy.test/https://example.com/blocked', {
       headers: { 'cf-connecting-ip': `10.2.${(i >> 8) & 255}.${i & 255}` },
     }));
@@ -135,7 +135,7 @@ try {
   const ips = Array.from({ length: 1000 }, (_, i) => `198.51.${(i >> 8) & 255}.${i & 255}`);
   for (let i = 0; i < ips.length; i++) allowRateLimit(ips[i], seedNow + i * 50);
   let rlNow = seedNow + 60_000;
-  const jsRateLimit1kIps = benchSyncBatched(1000, 100, 100, i => {
+  const jsRateLimit1kIps = benchSyncBatched(2000, 500, 200, i => {
     rlNow += 250;
     allowRateLimit(ips[i % 1000], rlNow);
   });

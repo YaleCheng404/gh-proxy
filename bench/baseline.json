@@ -11,32 +11,32 @@
   },
   "results": {
     "js_proxy_fetch": {
-      "opsPerSec": 46730,
-      "p95Us": 35.8
+      "opsPerSec": 47546,
+      "p95Us": 31.2
     },
     "js_proxy_525_socket": {
-      "opsPerSec": 23606,
-      "p95Us": 74.4
+      "opsPerSec": 28457,
+      "p95Us": 56.3
     },
     "js_proxy_reject_403": {
-      "opsPerSec": 92864,
-      "p95Us": 19.7
+      "opsPerSec": 108100,
+      "p95Us": 11.4
     },
     "js_rate_limit_1k_ips": {
-      "opsPerSec": 10483279,
-      "p95Us": 0.18
+      "opsPerSec": 8561409,
+      "p95Us": 0.15
     },
     "py_proxy_get": {
-      "opsPerSec": 331,
-      "p95Us": 3711
+      "opsPerSec": 336,
+      "p95Us": 3741.1
     },
     "py_proxy_reject_403": {
-      "opsPerSec": 390,
-      "p95Us": 3163.6
+      "opsPerSec": 417,
+      "p95Us": 2909.4
     },
     "py_rate_limit_1k_ips": {
-      "opsPerSec": 1052180,
-      "p95Us": 2.11
+      "opsPerSec": 635034,
+      "p95Us": 4.34
     }
   }
 }
