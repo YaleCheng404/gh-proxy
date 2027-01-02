@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
@@ -11,26 +12,24 @@ const { setSocketConnector } = await import(
   pathToFileURL(path.join(root, 'socket-fetch.js')).href
 );
 
-const BODY = new TextEncoder().encode('hello benchmark payload');
-const CHUNKED_RES = new TextEncoder().encode(
+const BODY = Buffer.from('hello benchmark payload');
+const CHUNKED_RES = Buffer.from(
   'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n17\r\nhello benchmark payload\r\n0\r\n\r\n',
 );
-const SAMPLE_ROUNDS = 5;
+const SAMPLE_ROUNDS = 7;
 
-function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)];
-}
+const median = values => [...values].sort((a, b) => a - b)[values.length >> 1];
+const summarize = (ops, p95) => ({
+  opsPerSec: Math.round(median(ops)),
+  p95Us: Number(median(p95).toFixed(2)),
+});
 
 function createSocket(bytes) {
   let sent = false;
   return {
     readable: new ReadableStream({
       pull(controller) {
-        if (sent) {
-          controller.close();
-          return;
-        }
+        if (sent) return controller.close();
         sent = true;
         controller.enqueue(bytes);
       },
@@ -42,8 +41,8 @@ function createSocket(bytes) {
 
 async function benchAsync(iterations, warmup, fn) {
   for (let i = 0; i < warmup; i++) await fn(i);
-  const opsList = [];
-  const p95List = [];
+  const ops = [];
+  const p95 = [];
   for (let r = 0; r < SAMPLE_ROUNDS; r++) {
     const samples = new Float64Array(iterations);
     const totalStart = performance.now();
@@ -52,38 +51,34 @@ async function benchAsync(iterations, warmup, fn) {
       await fn(i);
       samples[i] = (performance.now() - t0) * 1000;
     }
-    const totalSec = (performance.now() - totalStart) / 1000;
+    ops.push(iterations / ((performance.now() - totalStart) / 1000));
     samples.sort();
-    opsList.push(iterations / totalSec);
-    p95List.push(samples[Math.floor(iterations * 0.95)]);
+    p95.push(samples[Math.floor(iterations * 0.95)]);
   }
-  return {
-    opsPerSec: Math.round(median(opsList)),
-    p95Us: Number(median(p95List).toFixed(2)),
-  };
+  return summarize(ops, p95);
 }
 
-function benchSync(iterations, warmup, fn) {
-  for (let i = 0; i < warmup; i++) fn(i);
-  const opsList = [];
-  const p95List = [];
-  for (let r = 0; r < SAMPLE_ROUNDS; r++) {
-    const samples = new Float64Array(iterations);
-    const totalStart = performance.now();
-    for (let i = 0; i < iterations; i++) {
-      const t0 = performance.now();
-      fn(i);
-      samples[i] = (performance.now() - t0) * 1000;
-    }
-    const totalSec = (performance.now() - totalStart) / 1000;
-    samples.sort();
-    opsList.push(iterations / totalSec);
-    p95List.push(samples[Math.floor(iterations * 0.95)]);
+function benchSyncBatched(batches, batchSize, warmupBatches, fn) {
+  for (let b = 0; b < warmupBatches; b++) {
+    for (let i = 0; i < batchSize; i++) fn(b * batchSize + i);
   }
-  return {
-    opsPerSec: Math.round(median(opsList)),
-    p95Us: Number(median(p95List).toFixed(2)),
-  };
+  const ops = [];
+  const p95 = [];
+  const totalOps = batches * batchSize;
+  for (let r = 0; r < SAMPLE_ROUNDS; r++) {
+    const samples = new Float64Array(batches);
+    const totalStart = performance.now();
+    for (let b = 0; b < batches; b++) {
+      const base = b * batchSize;
+      const t0 = performance.now();
+      for (let i = 0; i < batchSize; i++) fn(base + i);
+      samples[b] = ((performance.now() - t0) / batchSize) * 1000;
+    }
+    ops.push(totalOps / ((performance.now() - totalStart) / 1000));
+    samples.sort();
+    p95.push(samples[Math.floor(batches * 0.95)]);
+  }
+  return summarize(ops, p95);
 }
 
 const origDateNow = Date.now;
@@ -92,14 +87,13 @@ let fakeNow = 1_000_000;
 Date.now = () => (fakeNow += 250);
 
 try {
-  // 1. Proxy GET hot path (entry validation + blob rewrite + header drop + mock fetch)
   globalThis.fetch = async () => new Response(BODY, {
     status: 200,
     headers: { 'content-length': String(BODY.byteLength), 'set-cookie': 'a=1' },
   });
   resetRateLimits();
   resetSocketFallback();
-  const jsProxyFetch = await benchAsync(1500, 300, async i => {
+  const jsProxyFetch = await benchAsync(3000, 400, async i => {
     const res = await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/blob/main/README.md', {
       headers: {
         'cf-connecting-ip': `10.0.${(i >> 8) & 255}.${i & 255}`,
@@ -111,13 +105,12 @@ try {
     await res.arrayBuffer();
   });
 
-  // 2. Cached 525 socket fallback path
   globalThis.fetch = async () => new Response('cf 525', { status: 525 });
   setSocketConnector(() => createSocket(CHUNKED_RES));
   resetRateLimits();
   resetSocketFallback();
   await (await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/raw/main/warmup'))).arrayBuffer();
-  const jsProxy525Socket = await benchAsync(600, 120, async i => {
+  const jsProxy525Socket = await benchAsync(2000, 300, async i => {
     const res = await worker.fetch(new Request('https://proxy.test/https://github.com/user/repo/raw/main/file', {
       headers: {
         'cf-connecting-ip': `10.1.${(i >> 8) & 255}.${i & 255}`,
@@ -128,26 +121,23 @@ try {
     await res.arrayBuffer();
   });
 
-  // 3. Rejected 403 target fast path
   globalThis.fetch = async () => { throw new Error('should not fetch'); };
   resetRateLimits();
-  const jsProxyReject403 = await benchAsync(2000, 400, async i => {
+  const jsProxyReject403 = await benchAsync(4000, 500, async i => {
     const res = await worker.fetch(new Request('https://proxy.test/https://example.com/blocked', {
       headers: { 'cf-connecting-ip': `10.2.${(i >> 8) & 255}.${i & 255}` },
     }));
     await res.text();
   });
 
-  // 4. Rate limiter under 1,000 active distinct IP buckets (guards O(N) sweep regressions)
   resetRateLimits();
   const seedNow = 10_000_000;
-  for (let i = 0; i < 1000; i++) {
-    allowRateLimit(`198.51.${(i >> 8) & 255}.${i & 255}`, seedNow + i * 50);
-  }
+  const ips = Array.from({ length: 1000 }, (_, i) => `198.51.${(i >> 8) & 255}.${i & 255}`);
+  for (let i = 0; i < ips.length; i++) allowRateLimit(ips[i], seedNow + i * 50);
   let rlNow = seedNow + 60_000;
-  const jsRateLimit1kIps = benchSync(20_000, 2000, i => {
+  const jsRateLimit1kIps = benchSyncBatched(1000, 100, 100, i => {
     rlNow += 250;
-    allowRateLimit(`198.51.${((i % 1000) >> 8) & 255}.${i % 1000}`, rlNow);
+    allowRateLimit(ips[i % 1000], rlNow);
   });
 
   console.log(JSON.stringify({

@@ -310,8 +310,7 @@ function parseContentLength(value) {
 }
 
 function isTooLarge(contentLength) {
-  const size = parseContentLength(contentLength);
-  return size !== null && size > MAX_FILE_SIZE;
+  return (parseContentLength(contentLength) ?? 0) > MAX_FILE_SIZE;
 }
 
 export { isAllowed, parseTarget, allowRateLimit, resetRateLimits, resetSocketFallback, isTooLarge };

@@ -66,6 +66,6 @@ python -m unittest discover -s tests -p "test_*.py"
 python -m pip check
 ```
 
-压测红线使用进程内 Mock 上游对比 [bench/baseline.json](bench/baseline.json)：任一核心场景吞吐下降超过 15%，或 P95 延迟升高超过 20%（且高于 5 µs 噪声下限）时返回非零退出码。可通过 `npm run bench:update` 更新基线，或运行 `node bench/run.mjs --compare-ref <git-ref>` 执行同机 A/B 对比（CI 中 PR 自动对比 base 分支）。
+压测红线对比 [bench/baseline.json](bench/baseline.json)：吞吐下降超过 15% 或 P95 升高超过 20% 时失败。使用 `npm run bench:update` 更新基线，或 `node bench/run.mjs --compare-ref <git-ref>` 执行同机对比。
 
 [MIT License](LICENSE)

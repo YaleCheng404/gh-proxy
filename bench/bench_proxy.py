@@ -5,62 +5,56 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
+from statistics import median
 from unittest.mock import patch
 
 import httpx
 
-SAMPLE_ROUNDS = 5
+SAMPLE_ROUNDS = 7
 BODY = b"hello benchmark payload"
 BODY_LEN = str(len(BODY))
 
 
-def median(values: list[float]) -> float:
-    s = sorted(values)
-    return s[len(s) // 2]
+def summarize(ops: list[float], p95: list[float]) -> dict[str, float]:
+    return {"opsPerSec": round(median(ops)), "p95Us": round(median(p95), 2)}
 
 
 async def bench_async(iterations: int, warmup: int, fn) -> dict[str, float]:
     for i in range(warmup):
         await fn(i)
-    ops_list: list[float] = []
-    p95_list: list[float] = []
+    ops, p95 = [], []
     for _ in range(SAMPLE_ROUNDS):
         samples = [0.0] * iterations
-        total_start = time.perf_counter()
+        start = time.perf_counter()
         for i in range(iterations):
             t0 = time.perf_counter()
             await fn(i)
             samples[i] = (time.perf_counter() - t0) * 1_000_000
-        total_sec = time.perf_counter() - total_start
+        ops.append(iterations / (time.perf_counter() - start))
         samples.sort()
-        ops_list.append(iterations / total_sec)
-        p95_list.append(samples[int(iterations * 0.95)])
-    return {
-        "opsPerSec": round(median(ops_list)),
-        "p95Us": round(median(p95_list), 2),
-    }
+        p95.append(samples[int(iterations * 0.95)])
+    return summarize(ops, p95)
 
 
-def bench_sync(iterations: int, warmup: int, fn) -> dict[str, float]:
-    for i in range(warmup):
-        fn(i)
-    ops_list: list[float] = []
-    p95_list: list[float] = []
+def bench_sync_batched(batches: int, batch_size: int, warmup_batches: int, fn) -> dict[str, float]:
+    for b in range(warmup_batches):
+        for i in range(batch_size):
+            fn(b * batch_size + i)
+    ops, p95 = [], []
+    total_ops = batches * batch_size
     for _ in range(SAMPLE_ROUNDS):
-        samples = [0.0] * iterations
-        total_start = time.perf_counter()
-        for i in range(iterations):
+        samples = [0.0] * batches
+        start = time.perf_counter()
+        for b in range(batches):
+            base = b * batch_size
             t0 = time.perf_counter()
-            fn(i)
-            samples[i] = (time.perf_counter() - t0) * 1_000_000
-        total_sec = time.perf_counter() - total_start
+            for i in range(batch_size):
+                fn(base + i)
+            samples[b] = ((time.perf_counter() - t0) / batch_size) * 1_000_000
+        ops.append(total_ops / (time.perf_counter() - start))
         samples.sort()
-        ops_list.append(iterations / total_sec)
-        p95_list.append(samples[int(iterations * 0.95)])
-    return {
-        "opsPerSec": round(median(ops_list)),
-        "p95Us": round(median(p95_list), 2),
-    }
+        p95.append(samples[int(batches * 0.95)])
+    return summarize(ops, p95)
 
 
 class StaticStream(httpx.AsyncByteStream):
@@ -82,10 +76,12 @@ async def run(root: Path) -> dict[str, dict[str, float]]:
         fake_now += 0.25
         return fake_now
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=StaticStream(), headers={"content-length": BODY_LEN, "set-cookie": "a=1"})
-
-    upstream = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    upstream = partial(
+        httpx.AsyncClient,
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, stream=StaticStream(), headers={"content-length": BODY_LEN, "set-cookie": "a=1"})
+        ),
+    )
     with patch.object(main_mod.httpx, "AsyncClient", upstream), patch.object(main_mod.time, "monotonic", next_monotonic):
         async with main_mod.app.router.lifespan_context(main_mod.app):
             async with httpx.AsyncClient(
@@ -105,7 +101,6 @@ async def run(root: Path) -> dict[str, dict[str, float]]:
                         },
                     ),
                 )
-
                 main_mod.reset_rate_limits()
                 py_proxy_reject_403 = await bench_async(
                     400,
@@ -118,30 +113,24 @@ async def run(root: Path) -> dict[str, dict[str, float]]:
 
     main_mod.reset_rate_limits()
     seed_now = 10_000_000.0
-    for i in range(1000):
-        main_mod.allow_request(f"198.51.{(i >> 8) & 255}.{i & 255}", seed_now + i * 0.05)
+    ips = [f"198.51.{(i >> 8) & 255}.{i & 255}" for i in range(1000)]
+    for i, ip in enumerate(ips):
+        main_mod.allow_request(ip, seed_now + i * 0.05)
     rl_now = seed_now + 60.0
 
     def rl_step(i: int) -> None:
         nonlocal rl_now
         rl_now += 0.25
-        main_mod.allow_request(f"198.51.{((i % 1000) >> 8) & 255}.{i % 1000}", rl_now)
-
-    py_rate_limit_1k_ips = bench_sync(10_000, 1000, rl_step)
+        main_mod.allow_request(ips[i % 1000], rl_now)
 
     return {
         "py_proxy_get": py_proxy_get,
         "py_proxy_reject_403": py_proxy_reject_403,
-        "py_rate_limit_1k_ips": py_rate_limit_1k_ips,
+        "py_rate_limit_1k_ips": bench_sync_batched(500, 50, 50, rl_step),
     }
 
 
-def main() -> None:
+if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=".")
-    args = parser.parse_args()
-    print(json.dumps(asyncio.run(run(Path(args.root).resolve()))))
-
-
-if __name__ == "__main__":
-    main()
+    print(json.dumps(asyncio.run(run(Path(parser.parse_args().root).resolve()))))

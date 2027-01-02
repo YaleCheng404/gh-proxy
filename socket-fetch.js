@@ -52,12 +52,6 @@ function createReader(socket) {
         if (!await fill()) throw new Error('Unexpected EOF while reading HTTP response');
       }
     },
-    async readExact(n) {
-      while (buf.length < n) {
-        if (!await fill()) throw new Error('Unexpected EOF while reading HTTP response body');
-      }
-      return consume(n);
-    },
     async readUpTo(n) {
       if (!buf.length && !await fill()) return null;
       return consume(Math.min(n, buf.length));
@@ -187,8 +181,11 @@ async function socketFetch(target, { method = 'GET', headers, body = null, conte
         let needCrlf = false;
         while (true) {
           if (needCrlf) {
-            const crlf = await reader.readExact(2);
-            if (crlf[0] !== 13 || crlf[1] !== 10) throw new Error('Malformed chunk terminator');
+            const c1 = await reader.readUpTo(2);
+            const crlf = c1 && c1.length === 2 ? c1 : c1 ? Buffer.concat([c1, (await reader.readUpTo(1)) ?? Buffer.alloc(0)]) : null;
+            if (!crlf || crlf.length < 2 || crlf[0] !== 13 || crlf[1] !== 10) {
+              throw new Error('Malformed chunk terminator');
+            }
           }
           const sizeLine = (await reader.readUntil(CRLF, MAX_LINE_BYTES)).toString('utf8');
           const token = sizeLine.split(';', 1)[0].trim();
